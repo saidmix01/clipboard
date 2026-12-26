@@ -16,14 +16,14 @@ export const initI18n = async () => {
   try {
     // 1. Check user preference
     // We try to get it from Electron preferences
-    let userPref = null;
+    let userPref: string | null = null;
     if (window.electronAPI?.getPreferences) {
         try {
             const prefs = await window.electronAPI.getPreferences();
-            if (prefs && prefs.language) {
+            if (prefs && typeof prefs.language === 'string') {
                 userPref = prefs.language;
             }
-        } catch (e) {
+        } catch {
             // Failed to get preferences for language
         }
     }
@@ -39,11 +39,11 @@ export const initI18n = async () => {
           } else {
             language = 'en';
           }
-      } catch (e) {
+      } catch {
           // Failed to get system locale
       }
     }
-  } catch (error) {
+  } catch {
     // Error detecting language
   }
 

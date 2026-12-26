@@ -8,11 +8,7 @@ import TopBar from './components/TopBar'
 import Dock from './components/Dock'
 import HistoryList, { type HistoryListRef } from './components/HistoryList'
 import FileList from './components/FileList'
-import AboutModal from './components/AboutModal'
-import OnboardingTour from './components/OnboardingTour'
-import ContextMenu from './components/ContextMenu'
 import DeleteModal from './components/DeleteModal'
-import OCRModal from './components/OCRModal'
 import DeviceRegistrationModal from './components/DeviceRegistrationModal'
 import DeviceSelectionModal from './components/DeviceSelectionModal'
 import type { HistoryItem, FilterType } from './types'
@@ -32,31 +28,28 @@ function App () {
   
   const { t } = useTranslation()
   const [darkMode, setDarkMode] = useState<boolean>(false)
-  const [aboutOpen, setAboutOpen] = useState<boolean>(false)
   const [token, setToken] = useState<string | null>(null)
   const [globalLoading, setGlobalLoading] = useState<boolean>(false)
   const [globalLoadingMsg, setGlobalLoadingMsg] = useState<string>('')
   const [appVersion, setAppVersion] = useState<string>('')
-  const [showTour, setShowTour] = useState<boolean>(false)
-  const [contextMenu, setContextMenu] = useState<{x: number, y: number, item: HistoryItem} | null>(null)
   const [itemToDelete, setItemToDelete] = useState<HistoryItem | null>(null)
   const [deletingLoading, setDeletingLoading] = useState<boolean>(false)
-  const [ocrImage, setOcrImage] = useState<string | null>(null)
   const [showDeviceSelection, setShowDeviceSelection] = useState<boolean>(false)
 
   // Files state
   const [files, setFiles] = useState<any[]>([])
   const [storage, setStorage] = useState<any>(null)
+  const [filesPage, setFilesPage] = useState<number>(1)
+  const [filesTotal, setFilesTotal] = useState<number>(0)
+  const FILES_PER_PAGE = 50
 
   const loadSession = useCallback(async () => {
     try {
       const sessionStr = await (window as any).electronAPI?.getConfig?.('session')
       if (sessionStr) {
         const session = JSON.parse(sessionStr)
-        if (session?.token) {
-          setToken(session.token)
-          // Also set legacy stub if needed, though backend request handles it via main process
-          ;(window as any).electronAPI?.setAuthToken?.(session.token)
+        if (session?.isAuthenticated || session?.token) {
+          setToken('authenticated')
           
           // Fetch user profile
           try {
@@ -67,7 +60,7 @@ function App () {
              if (u && u.avatarUrl) {
                 // Avatar available — could be shown in TopBar
              }
-          } catch (err) {
+          } catch {
              // Non-critical — user profile fetch failure doesn't block the app
           }
         }
@@ -86,12 +79,8 @@ function App () {
     if ((window as any).electronAPI?.onUiReset) {
       const off = (window as any).electronAPI.onUiReset(() => {
         setSearch('')
-        setAboutOpen(false)
-        setContextMenu(null)
         setItemToDelete(null)
-        setOcrImage(null)
         setShowDeviceSelection(false)
-        setShowTour(false)
       })
       return () => off?.()
     }
@@ -116,7 +105,7 @@ function App () {
   const fetchFiles = useCallback(async () => {
     setListLoading(true)
     try {
-        const res = await (window as any).electronAPI?.listFiles?.()
+        const res = await (window as any).electronAPI?.listFiles?.({ page: filesPage, limit: FILES_PER_PAGE })
         
         if (res && typeof res === 'object') {
             let targetData = res;
@@ -136,6 +125,7 @@ function App () {
             // Ensure items is an array
             const items = Array.isArray(targetData.items) ? targetData.items : [];
             setFiles(items)
+            setFilesTotal(Number(targetData.total) || items.length)
             
             if (targetData.storage) {
                 setStorage(targetData.storage)
@@ -149,10 +139,16 @@ function App () {
     } finally {
         setListLoading(false)
     }
-  }, [])
+  }, [filesPage])
+
+  useEffect(() => {
+    if (filter === 'documents') fetchFiles()
+  }, [filesPage])
 
   // Centralized Data Fetching
+  const requestRef = useRef(0)
   const fetchData = useCallback(async (isLoadMore = false) => {
+      const requestId = ++requestRef.current
       if (filter === 'documents') {
           fetchFiles()
           return
@@ -202,6 +198,8 @@ function App () {
 
           const results = await (window as any).electronAPI?.getClipboardHistory?.(queryOpts)
           
+          // Llegó tarde: ya hay otra búsqueda o filtro en curso
+          if (requestId !== requestRef.current) return
           if (Array.isArray(results)) {
               if (isLoadMore) {
                   setDisplayed(prev => [...prev, ...results])
@@ -238,7 +236,7 @@ function App () {
   // Simplest is to re-fetch page 0.
   useEffect(() => {
     if ((window as any).electronAPI?.onClipboardUpdate) {
-      const off = (window as any).electronAPI.onClipboardUpdate((_data: any) => {
+      const off = (window as any).electronAPI.onClipboardUpdate(() => {
           // Siempre re-fetch desde la fuente para respetar filtros actuales
           // (deviceId, search, tipo). El broadcast ya lleva datos normalizados
           // pero fetchData aplica los filtros correctos del estado local.
@@ -338,7 +336,6 @@ function App () {
   useEffect(() => {
     const root = document.documentElement
     root.setAttribute('data-theme', darkMode ? 'dark' : 'light')
-    ;(window as any).electronAPI?.setConfig?.('darkMode', darkMode.toString())
   }, [darkMode])
 
   // App Version
@@ -400,7 +397,7 @@ function App () {
   // Sync Listener
   useEffect(() => {
     if ((window as any).electronAPI?.onDevicesSyncComplete) {
-      const off = (window as any).electronAPI.onDevicesSyncComplete((_devices: any[]) => {
+      const off = (window as any).electronAPI.onDevicesSyncComplete(() => {
           setShowDeviceSelection(true)
       })
       return () => off?.()
@@ -427,7 +424,7 @@ function App () {
         } else {
             notifyError(t('files.upload_error', { msg: res?.error || 'Unknown' }))
         }
-    } catch (e) {
+    } catch {
         notifyError(t('files.upload_error', { msg: '' }))
     }
   }
@@ -449,7 +446,7 @@ function App () {
           } else {
               notifyError(t('files.delete_error'))
           }
-      } catch (e) {
+      } catch {
           notifyError(t('files.delete_error'))
       } finally {
           setFileToDelete(null)
@@ -487,6 +484,11 @@ function App () {
                 <FileList 
                     items={files} 
                     storage={storage} 
+                    currentPage={filesPage}
+                    totalPages={Math.max(1, Math.ceil(filesTotal / FILES_PER_PAGE))}
+                    totalItems={filesTotal}
+                    limit={FILES_PER_PAGE}
+                    onPageChange={setFilesPage}
                     onDelete={handleDeleteFile}
                     onDownload={(item) => {
                         (window as any).electronAPI?.downloadFile?.(item.id, item.originalName)
@@ -506,16 +508,10 @@ function App () {
               (window as any).electronAPI?.toggleFavorite?.({ id: item.id, isFavorite: !item.favorite })
             }}
             onCopy={async (item) => {
-              const isImage = item.value.startsWith('data:image') || item.value.startsWith('[LOCAL_IMAGE]:') || !!(item as any).imagePath
-              if (isImage) {
-                await (window as any).electronAPI?.copyImage?.(item.value)
-                ;(window as any).electronAPI?.pasteText?.()
-                setTimeout(() => { ;(window as any).electronAPI?.hideWindow?.() }, 100)
-              } else {
-                ;(window as any).electronAPI?.copyText(item.value)
-                ;(window as any).electronAPI?.pasteText?.()
-                setTimeout(() => { ;(window as any).electronAPI?.hideWindow?.() }, 100)
-              }
+              const copied = await (window as any).electronAPI?.copyItem?.(item.id)
+              if (!copied) return
+              ;(window as any).electronAPI?.pasteText?.()
+              setTimeout(() => { ;(window as any).electronAPI?.hideWindow?.() }, 100)
             }}
             onDelete={(item) => {
               setItemToDelete(item)
@@ -538,17 +534,6 @@ function App () {
             }}
           />
 
-          <OnboardingTour
-            open={showTour}
-            onClose={() => setShowTour(false)}
-            onComplete={async () => {
-              try {
-                await (window as any).electronAPI?.setConfig?.('firstRunGuideDone', 'true')
-              } catch {}
-              setShowTour(false)
-            }}
-          />
-
           {globalLoading && (
             <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-[20000]">
               <div className="bg-[color:var(--color-surface)] border border-[color:var(--color-border)] rounded-lg p-4 flex flex-col items-center gap-3 shadow-lg">
@@ -563,18 +548,6 @@ function App () {
 
         </AppShell>
       </div>
-
-      {contextMenu && (
-        <ContextMenu
-          x={contextMenu.x}
-          y={contextMenu.y}
-          onDelete={() => {
-            setItemToDelete(contextMenu.item)
-            setContextMenu(null)
-          }}
-          onClose={() => setContextMenu(null)}
-        />
-      )}
 
       <DeleteModal
             open={!!itemToDelete}
@@ -596,18 +569,6 @@ function App () {
         }}
         onClose={() => setItemToDelete(null)}
       />
-      <AboutModal
-        open={aboutOpen}
-        onClose={() => setAboutOpen(false)}
-        onBack={() => { setAboutOpen(false) }}
-      />
-      
-      <OCRModal
-        isOpen={!!ocrImage}
-        imageUrl={ocrImage}
-        onClose={() => setOcrImage(null)}
-      />
-
       {/* Delete file confirmation */}
       <DeleteModal
         open={!!fileToDelete}

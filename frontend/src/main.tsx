@@ -1,13 +1,14 @@
 // src/main.tsx
-import { StrictMode } from 'react';
+import { StrictMode, Suspense, lazy } from 'react';
 import { createRoot } from 'react-dom/client';
-import App from './App';
-import OCRWindow from './components/OCRWindow';
-import CodeWindow from './components/CodeWindow';
-import SettingsWindow from './components/SettingsWindow';
-import AuthWindow from './components/AuthWindow';
 import './index.css';
 import { initI18n } from './i18n';
+
+const App = lazy(() => import('./App'));
+const OCRWindow = lazy(() => import('./components/OCRWindow'));
+const CodeWindow = lazy(() => import('./components/CodeWindow'));
+const SettingsWindow = lazy(() => import('./components/SettingsWindow'));
+const AuthWindow = lazy(() => import('./components/AuthWindow'));
 
 initI18n().then(() => {
   const params = new URLSearchParams(window.location.search)
@@ -21,7 +22,9 @@ initI18n().then(() => {
 
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <Component />
+      <Suspense fallback={null}>
+        <Component />
+      </Suspense>
     </StrictMode>
   );
 });

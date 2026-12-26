@@ -12,6 +12,7 @@ import { StarIcon as StarSolid } from '@heroicons/react/24/solid'
 import type { HistoryItem } from '../types'
 import { useTranslation } from 'react-i18next'
 import LazyImage from './LazyImage'
+import { toLocalImageUrl } from '../utils/localImage'
 
 function isCodeSnippet(text: string): boolean {
   const trimmed = text.trim()
@@ -26,6 +27,10 @@ function isCodeSnippet(text: string): boolean {
   const looksMultiline = lines.length > 2 && lines.some(l => /[{};=]/.test(l.trim()))
   return hasCode || looksMultiline
 }
+
+// La tarjeta muestra unas pocas líneas: procesar todo el texto (JSON, resaltado)
+// congelaba la ventana con copias grandes.
+const MAX_CARD_CHARS = 300
 
 function CodeBlock({ code }: { code: string }) {
   const ref = useRef<HTMLElement>(null)
@@ -60,10 +65,11 @@ function Card({ item, selected, onCopy, onToggleFavorite, onDelete, highlightMat
   const [copied, setCopied] = useState(false)
 
   const isImage = item.value.startsWith('data:image') || !!(item as any).imagePath || item.value.startsWith('[LOCAL_IMAGE]:') || !!item.previewPath || !!item.originalPath
-  const isCode = !isImage && isCodeSnippet(item.value)
+  const shownText = isImage ? '' : item.value.slice(0, MAX_CARD_CHARS)
+  const isCode = !isImage && isCodeSnippet(shownText)
 
   // Resolve image paths
-  let previewPath: string | undefined = item.previewPath
+  const previewPath: string | undefined = item.previewPath
   let originalPath: string | undefined = item.originalPath
   let imagePath: string | undefined = item.imagePath
 
@@ -78,9 +84,9 @@ function Card({ item, selected, onCopy, onToggleFavorite, onDelete, highlightMat
   if (item.value.startsWith('data:image') && !previewPath && !originalPath && !imagePath) {
     legacyImageSrc = item.value
   } else if ((item as any).imagePath && !previewPath && !originalPath) {
-    legacyImageSrc = `local-image://${String((item as any).imagePath)}`
+    legacyImageSrc = toLocalImageUrl(String((item as any).imagePath))
   } else if (item.value.startsWith('[LOCAL_IMAGE]:') && !previewPath && !originalPath) {
-    legacyImageSrc = `local-image://${item.value.replace('[LOCAL_IMAGE]:', '')}`
+    legacyImageSrc = toLocalImageUrl(item.value.replace('[LOCAL_IMAGE]:', ''))
   }
 
   const handleCopy = () => {
@@ -94,19 +100,19 @@ function Card({ item, selected, onCopy, onToggleFavorite, onDelete, highlightMat
     if (isImage) {
       let path = item.value
       if (item.value.startsWith('[LOCAL_IMAGE]:')) {
-        path = `local-image://${item.value.replace('[LOCAL_IMAGE]:', '')}`
+        path = toLocalImageUrl(item.value.replace('[LOCAL_IMAGE]:', ''))
       } else if ((item as any).imagePath) {
-        path = `local-image://${(item as any).imagePath}`
+        path = toLocalImageUrl(String((item as any).imagePath))
       }
       ;(window as any).electronAPI?.openOCRWindow?.(path)
     } else {
-      ;(window as any).electronAPI?.openCodeEditor?.(item.value)
+      ;(window as any).electronAPI?.openCodeItem?.(item.id)
     }
     ;(window as any).electronAPI?.hideWindow?.()
   }
 
   // Determine type color and icon
-  let borderColor = 'border-transparent'
+  let borderColor: string
   let hoverBorderColor = 'hover:border-[color:var(--color-type-text)]'
   let TypeIcon = Bars3BottomLeftIcon
   let iconColor = 'text-[color:var(--color-type-text)]'
@@ -187,7 +193,7 @@ function Card({ item, selected, onCopy, onToggleFavorite, onDelete, highlightMat
           </>
         ) : isCode ? (
           <div className="overflow-hidden rounded-md bg-[color:var(--color-bg)] border border-[color:var(--color-border)] p-2" style={{ maxHeight: 64 }}>
-            <CodeBlock code={item.value} />
+            <CodeBlock code={shownText} />
           </div>
         ) : (
           <p
@@ -199,7 +205,7 @@ function Card({ item, selected, onCopy, onToggleFavorite, onDelete, highlightMat
               overflow: 'hidden',
             }}
           >
-            {highlightMatch(item.value, search)}
+            {highlightMatch(shownText, search)}
           </p>
         )}
 

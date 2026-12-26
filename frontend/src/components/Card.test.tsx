@@ -6,7 +6,7 @@ const noop = () => {}
 test('renderiza texto y resalta coincidencias', () => {
   render(
     <Card
-      item={{ value: 'Hola mundo', favorite: false }}
+      item={{ id: 'test-1', type: 'text', value: 'Hola mundo', favorite: false }}
       selected={false}
       onCopy={noop}
       onToggleFavorite={noop}

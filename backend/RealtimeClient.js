@@ -12,7 +12,6 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.RealtimeClient = void 0;
 const supabase_js_1 = require("@supabase/supabase-js");
-const db = require('../db');
 class RealtimeClient {
     constructor() {
         this.supabase = null;

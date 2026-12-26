@@ -6,14 +6,15 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.BackendDaemon = void 0;
 const electron_1 = require("electron");
 const axios_1 = __importDefault(require("axios"));
-const ipc_utils_1 = require("./ipc-utils");
 const RealtimeClient_1 = require("./RealtimeClient");
 // Import existing DB module (JS)
 const db = require('../db');
 class BackendDaemon {
     constructor() {
         this.isRefreshing = false;
+        this.refreshPromise = null;
         this.requestQueue = [];
+        this.updateTimer = null;
         this.baseUrl = 'https://backend-copyfy.onrender.com';
         try {
             const config = require('../config');
@@ -24,6 +25,10 @@ class BackendDaemon {
         this.client = axios_1.default.create({
             baseURL: this.baseUrl,
             timeout: 30000,
+            headers: {
+                'x-app-version': require('electron').app?.getVersion?.() || '1.2.8',
+                'x-platform': process.platform,
+            },
         });
         this.setupInterceptors();
         this.setupIPC();
@@ -129,10 +134,7 @@ class BackendDaemon {
         if (success) {
             const device = this.getActiveDevice();
             this.broadcast('device:changed', device);
-            const items = this.getItemsByActiveDevice();
-            const normalized = items.map(ipc_utils_1.normalizeItemForIPC);
-            this.broadcast('clipboard:updated', normalized);
-            this.broadcast('clipboard-update', normalized);
+            this.notifyClipboardUpdate();
             // Trigger sync — si ya hay uno corriendo, syncNow() retorna inmediatamente
             // y aun así emitimos device:sync-completed para no bloquear la UI
             try {
@@ -157,50 +159,103 @@ class BackendDaemon {
         }
         return success;
     }
-    getItemsByActiveDevice(limit = 20, offset = 0, filter = {}) {
-        const activeDevice = this.getActiveDevice();
-        if (!activeDevice) {
-            // No active device found even after recovery — show all items as fallback
-            // rather than showing nothing to the user
-            console.warn('[BackendDaemon] No active device found. Returning all items as fallback.');
-            return db.getItems(limit, offset, filter);
-        }
-        return db.getItems(limit, offset, { ...filter, deviceId: activeDevice.Id });
-    }
     saveClipboardItem(value, type) {
-        let activeDevice = this.getActiveDevice();
-        if (!activeDevice) {
-            // Last resort: try to use ensureLocalDevice to guarantee items are saved
-            console.warn('[BackendDaemon] No active device selected. Attempting ensureLocalDevice fallback...');
-            const localId = db.ensureLocalDevice();
-            if (localId && localId !== 'unknown') {
-                db.setActiveDevice(localId);
-                activeDevice = this.getActiveDevice();
-            }
-            if (!activeDevice) {
-                console.error('[BackendDaemon] Cannot save item: no device available even after recovery.');
-                return null;
-            }
+        // Always attribute locally copied items to the local machine (localDeviceId),
+        // regardless of which remote device the user is currently viewing.
+        const localId = db.ensureLocalDevice();
+        if (!localId || localId === 'unknown') {
+            console.error('[BackendDaemon] Cannot save item: no local device available.');
+            return null;
         }
-        const result = db.insertItem(value, type, activeDevice.Id);
-        if (result) {
-            // Broadcast con datos normalizados para que el renderer reciba el shape correcto
-            const items = this.getItemsByActiveDevice();
-            const normalized = items.map(ipc_utils_1.normalizeItemForIPC);
-            this.broadcast('clipboard:updated', normalized);
-            this.broadcast('clipboard-update', normalized);
-        }
+        const result = db.insertItem(value, type, localId);
+        if (result)
+            this.notifyClipboardUpdate();
         return result;
     }
+    async logout() {
+        const { accessToken, refreshToken } = db.getSettings();
+        this.stopSession();
+        await db.switchUserDatabase(require('electron').app, null);
+        db.updateSettings({ AccessToken: null, RefreshToken: null });
+        this.prepareLocalDevice();
+        this.broadcast('session-changed', null);
+        this.notifyClipboardUpdate();
+        // Avisar al servidor al final: sin red, la sesión local ya quedó cerrada
+        if (accessToken && refreshToken)
+            await this.revokeSession(accessToken, refreshToken);
+    }
+    async revokeSession(accessToken, refreshToken) {
+        const options = { timeout: 10000 };
+        const revoke = (access, refresh) => axios_1.default.post(`${this.baseUrl}/auth/logout`, { refreshToken: refresh }, { ...options, headers: { Authorization: `Bearer ${access}` } });
+        try {
+            await revoke(accessToken, refreshToken);
+        }
+        catch (error) {
+            if (error.response?.status !== 401)
+                return;
+            // El token de acceso ya había caducado: renovarlo para poder revocar
+            try {
+                const res = await axios_1.default.post(`${this.baseUrl}/auth/refresh`, { refreshToken }, options);
+                const { token, refreshToken: next } = res.data?.data || {};
+                if (token)
+                    await revoke(token, next || refreshToken);
+            }
+            catch { }
+        }
+    }
+    /**
+     * Inicia sesión: abre el historial de la cuenta antes de guardar los tokens,
+     * para que nada de la cuenta anterior se suba a la nueva.
+     */
+    async startSession(accessToken, refreshToken) {
+        const userId = this.extractUserIdFromToken(accessToken);
+        if (!userId)
+            throw new Error('Invalid access token');
+        // Misma cuenta (cambio de contraseña o sesión caducada): solo cambian los tokens
+        if (db.getSettings().activeUserId === userId) {
+            db.updateSettings({ AccessToken: accessToken, RefreshToken: refreshToken });
+            return;
+        }
+        this.stopSession();
+        await db.switchUserDatabase(require('electron').app, userId);
+        db.updateSettings({ AccessToken: accessToken, RefreshToken: refreshToken });
+        this.prepareLocalDevice();
+    }
+    stopSession() {
+        const { SyncEngine } = require('./SyncEngine');
+        SyncEngine.getInstance().endSession();
+        RealtimeClient_1.RealtimeClient.getInstance().disconnect();
+    }
+    /** Registra este equipo en la base abierta y lo deja seleccionado si no hay otro. */
+    prepareLocalDevice() {
+        const device = db.getDevice();
+        if (device) {
+            db.registerDevice({
+                Id: device.Id,
+                OsName: process.platform,
+                Name: device.Name,
+                VersionApp: require('electron').app.getVersion()
+            });
+            // Claim orphan items (legacy items with NULL deviceId) for this local device
+            db.claimOrphanItems(device.Id);
+            if (!db.getSettings().selectedDeviceId)
+                db.setActiveDevice(device.Id);
+        }
+    }
+    // Avisa a las ventanas que el historial cambió; cada una vuelve a pedir lo que
+    // muestra. Varios cambios seguidos se agrupan en un solo aviso.
     notifyClipboardUpdate() {
-        const items = this.getItemsByActiveDevice();
-        const normalized = items.map(ipc_utils_1.normalizeItemForIPC);
-        this.broadcast('clipboard:updated', normalized);
-        this.broadcast('clipboard-update', normalized);
+        if (this.updateTimer)
+            return;
+        this.updateTimer = setTimeout(() => {
+            this.updateTimer = null;
+            this.broadcast('clipboard-update');
+        }, 50);
     }
     broadcast(channel, data) {
         const windows = electron_1.BrowserWindow.getAllWindows();
-        windows.forEach(w => w.webContents.send(channel, data));
+        windows.forEach(w => { if (!w.isDestroyed())
+            w.webContents.send(channel, data); });
     }
     async request(config) {
         try {
@@ -234,7 +289,9 @@ class BackendDaemon {
         }, (error) => Promise.reject(error));
         this.client.interceptors.response.use((response) => response, async (error) => {
             const originalRequest = error.config;
-            if (error.response?.status === 401 && !originalRequest._retry) {
+            const reqUrl = String(originalRequest?.url || '');
+            const isAuthEndpoint = reqUrl.includes('/auth/login') || reqUrl.includes('/auth/register') || reqUrl.includes('/auth/refresh') || reqUrl.includes('/auth/forgot') || reqUrl.includes('/auth/reset');
+            if (error.response?.status === 401 && !originalRequest?._retry && !isAuthEndpoint) {
                 if (this.isRefreshing) {
                     // Queue this request until refresh is done
                     return new Promise((resolve, reject) => {
@@ -243,6 +300,7 @@ class BackendDaemon {
                 }
                 originalRequest._retry = true;
                 this.isRefreshing = true;
+                const refreshTokenUsed = db.getSettings().refreshToken;
                 try {
                     await this.performRefreshToken();
                     this.processQueue(null);
@@ -250,8 +308,16 @@ class BackendDaemon {
                 }
                 catch (refreshError) {
                     this.processQueue(refreshError);
-                    // Clear session on fatal refresh error
-                    db.updateSettings({ AccessToken: null, RefreshToken: null });
+                    const refreshStatus = refreshError?.response?.status;
+                    const isFatalAuthError = refreshStatus === 400 || refreshStatus === 401 || refreshError?.message === 'No refresh token available';
+                    if (isFatalAuthError && db.getSettings().refreshToken === refreshTokenUsed) {
+                        // Solo caducó la sesión: el historial de la cuenta sigue abierto
+                        db.updateSettings({ AccessToken: null, RefreshToken: null });
+                        electron_1.BrowserWindow.getAllWindows().forEach((w) => {
+                            if (!w.isDestroyed())
+                                w.webContents.send('session-changed', null);
+                        });
+                    }
                     return Promise.reject(refreshError);
                 }
                 finally {
@@ -262,30 +328,41 @@ class BackendDaemon {
         });
     }
     async performRefreshToken() {
-        const settings = db.getSettings();
-        if (!settings.refreshToken) {
-            throw new Error('No refresh token available');
+        if (this.refreshPromise) {
+            return this.refreshPromise;
         }
-        try {
-            const response = await axios_1.default.post(`${this.baseUrl}/auth/refresh`, {
-                refreshToken: settings.refreshToken,
-            });
-            if (response.data && response.data.success && response.data.data) {
-                const { token, refreshToken } = response.data.data;
-                db.updateSettings({
-                    AccessToken: token,
-                    RefreshToken: refreshToken || settings.refreshToken
-                });
-                return token;
+        this.refreshPromise = (async () => {
+            const settings = db.getSettings();
+            if (!settings.refreshToken) {
+                throw new Error('No refresh token available');
             }
-            else {
-                throw new Error('Invalid refresh token response format');
+            try {
+                const response = await axios_1.default.post(`${this.baseUrl}/auth/refresh`, { refreshToken: settings.refreshToken }, { timeout: 15000 });
+                if (response.data && response.data.success && response.data.data) {
+                    const { token, refreshToken } = response.data.data;
+                    // Si la sesión cambió mientras tanto, estos tokens ya no son de esta cuenta
+                    if (db.getSettings().refreshToken !== settings.refreshToken) {
+                        throw new Error('Session changed during refresh');
+                    }
+                    db.updateSettings({
+                        AccessToken: token,
+                        RefreshToken: refreshToken || settings.refreshToken
+                    });
+                    return token;
+                }
+                else {
+                    throw new Error('Invalid refresh token response format');
+                }
             }
-        }
-        catch (error) {
-            console.error('[BackendDaemon] Refresh failed:', error);
-            throw error;
-        }
+            catch (error) {
+                console.error('[BackendDaemon] Refresh failed:', error);
+                throw error;
+            }
+            finally {
+                this.refreshPromise = null;
+            }
+        })();
+        return this.refreshPromise;
     }
     processQueue(error) {
         this.requestQueue.forEach((prom) => {
@@ -311,18 +388,21 @@ class BackendDaemon {
                     w.webContents.send(channel, data);
             });
         };
-        if (!silent)
-            sendToRenderer('devices:sync-start');
+        const userId = db.getSettings().activeUserId;
         try {
             // 1. Create local devices on backend
             const devices = db.getDevices();
             for (const device of devices) {
                 // Check if synced. Assuming db.js returns 'Synced' as 0 or 1 (integer)
+                if (db.getSettings().activeUserId !== userId)
+                    return;
                 if (!device.Synced) {
                     await this.createRemoteDevice(device);
                 }
             }
             // 2. Fetch remote devices
+            if (db.getSettings().activeUserId !== userId)
+                return;
             await this.fetchRemoteDevices();
             // 3. Notify
             const allDevices = db.getDevices();
@@ -349,8 +429,30 @@ class BackendDaemon {
                     appversion: localDevice.VersionApp
                 }
             };
-            await this.client.post('/devices', payload);
-            db.markDeviceSynced(localDevice.Id);
+            const userId = db.getSettings().activeUserId;
+            const res = await this.client.post('/devices', payload);
+            if (db.getSettings().activeUserId !== userId)
+                return;
+            const remoteId = res.data?.data?.device?.id || res.data?.device?.id || res.data?.data?.id || res.data?.id;
+            if (remoteId && remoteId !== localDevice.Id) {
+                db.registerDevice({
+                    Id: remoteId,
+                    Name: localDevice.Name,
+                    OsName: localDevice.OsName,
+                    VersionApp: localDevice.VersionApp
+                });
+                db.markDeviceSynced(remoteId);
+                const settings = db.getSettings();
+                if (settings.localDeviceId === localDevice.Id) {
+                    db.updateSettings({ LocalDeviceId: remoteId });
+                }
+                if (settings.selectedDeviceId === localDevice.Id) {
+                    db.updateSettings({ SelectedDeviceId: remoteId });
+                }
+            }
+            else {
+                db.markDeviceSynced(localDevice.Id);
+            }
         }
         catch (e) {
             console.error(`[BackendDaemon] Failed to create remote device ${localDevice.Id}:`, e.message);
@@ -358,7 +460,10 @@ class BackendDaemon {
     }
     async fetchRemoteDevices() {
         try {
+            const userId = db.getSettings().activeUserId;
             const res = await this.client.get('/devices');
+            if (db.getSettings().activeUserId !== userId)
+                return;
             let remoteDevices = res.data;
             // Handle potential API wrapper { success: true, data: { items: [...] } } or { success: true, data: [...] }
             if (!Array.isArray(remoteDevices)) {
@@ -399,15 +504,37 @@ class BackendDaemon {
         }
         BackendDaemon.ipcRegistered = true;
         // Trigger sync on login success
-        electron_1.ipcMain.on('auth:login-success', () => {
-            this.syncDevicesOnLogin();
-            // Connect to realtime after successful login
+        const { SyncEngine } = require('./SyncEngine');
+        electron_1.ipcMain.on('auth:login-success', async () => {
+            if (!db.getSettings().accessToken)
+                return;
+            await this.syncDevicesOnLogin();
+            SyncEngine.getInstance().startScheduler();
             this.connectRealtimeIfAuthenticated();
+            this.notifyClipboardUpdate();
         });
-        // Generic proxy for authenticated requests
+        electron_1.ipcMain.handle('auth:logout', async () => {
+            await this.logout();
+            return { success: true };
+        });
+        // Generic proxy for authenticated requests (relative paths only — SEC-09)
         electron_1.ipcMain.handle('backend-request', async (_, config) => {
             try {
-                const response = await this.client.request(config);
+                const rawUrl = String(config?.url || '').trim();
+                if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+                    return {
+                        success: false,
+                        error: 'Invalid request URL: only relative API paths are allowed',
+                        status: 400
+                    };
+                }
+                const safeConfig = {
+                    ...config,
+                    url: rawUrl,
+                    baseURL: this.baseUrl,
+                    allowAbsoluteUrls: false,
+                };
+                const response = await this.client.request(safeConfig);
                 return {
                     success: true,
                     data: response.data,
@@ -438,12 +565,7 @@ class BackendDaemon {
         electron_1.ipcMain.handle('devices:set-active', (_, deviceId) => {
             return this.setActiveDevice(deviceId);
         });
-        electron_1.ipcMain.handle('clipboard:get-items', (_, { limit = 20, offset = 0, filter = {} } = {}) => {
-            const items = this.getItemsByActiveDevice(limit, offset, filter);
-            return items.map(ipc_utils_1.normalizeItemForIPC);
-        });
         // --- Sync Engine APIs ---
-        const { SyncEngine } = require('./SyncEngine');
         electron_1.ipcMain.handle('sync:now', async () => {
             const syncEngine = SyncEngine.getInstance();
             return syncEngine.syncNow();

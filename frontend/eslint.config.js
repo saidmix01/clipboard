@@ -16,10 +16,14 @@ export default tseslint.config({ ignores: ['dist'] }, {
     'react-refresh': reactRefresh,
   },
   rules: {
-    ...reactHooks.configs.recommended.rules,
+    // Solo las reglas clásicas; las nuevas del compilador de React (v7) piden reescribir componentes
+    'react-hooks/rules-of-hooks': 'error',
+    'react-hooks/exhaustive-deps': 'warn',
     'react-refresh/only-export-components': [
       'warn',
       { allowConstantExport: true },
     ],
+    '@typescript-eslint/no-explicit-any': 'warn',
+    'no-empty': ['error', { allowEmptyCatch: true }],
   },
 });

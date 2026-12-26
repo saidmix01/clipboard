@@ -1,21 +1,20 @@
 /// <reference types="vite/client" />
 
 interface BackendAPI {
-    request: (config: any) => Promise<{ success: boolean; data: any; status: number; error?: string }>;
+    request: (config: Record<string, unknown>) => Promise<{ success: boolean; data: unknown; status: number; error?: string }>;
     getValidToken: () => Promise<string | null>;
     refreshToken: () => Promise<string | null>;
 }
 
 interface ElectronAPI {
     backend: BackendAPI;
-    getPreferences: () => Promise<any>;
+    getPreferences: () => Promise<Record<string, unknown>>;
     getConfig: (key: string) => Promise<string | null>;
     setConfig: (key: string, value: string) => Promise<void>;
     removeConfig: (key: string) => Promise<void>;
-    setAuthToken: (token: string) => void;
     setActiveDevice: (id: string) => Promise<boolean>;
-    // Allow loose typing for other IPC methods to prevent build errors
-    [key: string]: any;
+    // Allow typed access to additional IPC methods
+    [key: string]: ((...args: never[]) => unknown) | BackendAPI | unknown;
 }
 
 interface Window {

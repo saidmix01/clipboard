@@ -9,6 +9,8 @@ export interface IPCClipboardItem {
   favorite: boolean
   createdAt: string | undefined
   imagePath: string | null
+  // Longitud total del contenido; `value` puede ser solo el comienzo
+  size: number
 }
 
 export function normalizeItemForIPC(i: any): IPCClipboardItem {
@@ -18,6 +20,7 @@ export function normalizeItemForIPC(i: any): IPCClipboardItem {
     type: i.type,
     favorite: i.favorite,
     createdAt: i.createdAt,
+    size: i.size || 0,
     imagePath:
       i.type === 'image' &&
       typeof i.value === 'string' &&

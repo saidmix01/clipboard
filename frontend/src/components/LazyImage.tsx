@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, memo } from 'react'
+import { toLocalImageUrl } from '../utils/localImage'
 
 type LazyImageProps = {
   previewPath?: string
@@ -48,16 +49,7 @@ const LazyImage = memo(function LazyImage({
             // Entró en viewport: cargar imagen
             // Convertir ruta de archivo a URL usando protocolo local-image://
             // que está registrado en Electron
-            let fileUrl: string
-            if (imageFilePath.startsWith('local-image://')) {
-              fileUrl = imageFilePath
-            } else if (imageFilePath.startsWith('file://')) {
-              // Si viene con file://, convertir a local-image://
-              fileUrl = imageFilePath.replace('file://', 'local-image://')
-            } else {
-              // Ruta absoluta normal, usar protocolo local-image://
-              fileUrl = `local-image://${imageFilePath}`
-            }
+            const fileUrl = toLocalImageUrl(imageFilePath)
             setSrc(fileUrl)
           } else {
             // Salió del viewport: liberar memoria
@@ -94,8 +86,8 @@ const LazyImage = memo(function LazyImage({
   const handleError = () => {
     onError?.()
     // Si hay error, intentar con originalPath si es diferente
-    if (previewPath && originalPath && src === `local-image://${previewPath}`) {
-      setSrc(`local-image://${originalPath}`)
+    if (previewPath && originalPath && src === toLocalImageUrl(previewPath)) {
+      setSrc(toLocalImageUrl(originalPath))
     }
   }
 

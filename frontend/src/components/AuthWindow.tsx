@@ -6,15 +6,17 @@ import logo from '../../media/64x64.png'
 
 export default function AuthWindow() {
   const { t } = useTranslation()
-  const [mode, setMode] = useState<'login' | 'register'>('login')
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [name, setName] = useState('')
   const [error, setError] = useState<string | null>(null)
+  const [info, setInfo] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
   const isRegister = mode === 'register'
+  const isForgot = mode === 'forgot'
 
   useEffect(() => {
     const load = async () => {
@@ -35,12 +37,27 @@ export default function AuthWindow() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
+    setInfo(null)
     setLoading(true)
 
     try {
       const emailTrim = email.trim()
       const passTrim = password.trim()
       const nameTrim = name.trim()
+
+      if (isForgot) {
+        if (!emailTrim) { setError(t('auth.error_all_fields', 'Complete all fields')); return }
+        const res = await (window as any).electronAPI?.backend?.request({
+          url: '/auth/forgot-password',
+          method: 'POST',
+          data: { email: emailTrim },
+        })
+        if (!res || !res.success) {
+          throw new Error(res?.data?.message || res?.error || 'Request failed')
+        }
+        setInfo(t('auth.forgot_sent', 'If the email exists, a reset link has been sent'))
+        return
+      }
 
       if (isRegister) {
         if (!nameTrim || !emailTrim || !passTrim) { setError(t('auth.error_all_fields', 'Complete all fields')); return }
@@ -97,7 +114,13 @@ export default function AuthWindow() {
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800 drag_region shrink-0">
         <div className="flex items-center gap-2 no_drag">
           <img src={logo} alt="CopyFy" className="w-4 h-4 rounded-sm" />
-          <span className="text-xs font-medium">{isRegister ? t('auth.register_title', 'Create Account') : t('auth.login_title', 'Log In')}</span>
+          <span className="text-xs font-medium">
+            {isForgot
+              ? t('auth.forgot_title', 'Recover Password')
+              : isRegister
+                ? t('auth.register_title', 'Create Account')
+                : t('auth.login_title', 'Log In')}
+          </span>
         </div>
         <button onClick={() => (window as any).electronAPI?.closeWindow?.()} className="p-1 rounded text-zinc-400 hover:text-white hover:bg-red-500 transition-colors no_drag" aria-label="Close">
           <XMarkIcon className="w-3.5 h-3.5" />
@@ -115,27 +138,49 @@ export default function AuthWindow() {
             <InputField icon={<UserIcon className="w-4 h-4" />} type="text" placeholder={t('auth.name_placeholder', 'Name')} value={name} onChange={setName} />
           )}
           <InputField icon={<EnvelopeIcon className="w-4 h-4" />} type="email" placeholder={t('auth.email_placeholder', 'Email')} value={email} onChange={setEmail} />
-          <InputField icon={<LockClosedIcon className="w-4 h-4" />} type="password" placeholder={t('auth.password_placeholder', 'Password')} value={password} onChange={setPassword} />
+          {!isForgot && (
+            <InputField icon={<LockClosedIcon className="w-4 h-4" />} type="password" placeholder={t('auth.password_placeholder', 'Password')} value={password} onChange={setPassword} />
+          )}
           {isRegister && (
             <InputField icon={<LockClosedIcon className="w-4 h-4" />} type="password" placeholder={t('auth.confirm_password_placeholder', 'Confirm password')} value={confirmPassword} onChange={setConfirmPassword} />
           )}
 
           {error && <p className="text-xs text-red-500 text-center">{error}</p>}
+          {info && <p className="text-xs text-emerald-600 dark:text-emerald-400 text-center">{info}</p>}
 
           <button
             type="submit"
             disabled={loading}
             className="w-full py-2 rounded-md bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-medium transition-colors disabled:opacity-50"
           >
-            {loading ? '...' : isRegister ? t('auth.register_button', 'Create Account') : t('auth.login_button', 'Log In')}
+            {loading
+              ? '...'
+              : isForgot
+                ? t('auth.forgot_button', 'Send reset link')
+                : isRegister
+                  ? t('auth.register_button', 'Create Account')
+                  : t('auth.login_button', 'Log In')}
           </button>
         </form>
 
+        {!isForgot && !isRegister && (
+          <button
+            onClick={() => { setMode('forgot'); setError(null); setInfo(null) }}
+            className="mt-2.5 text-xs text-zinc-500 hover:text-indigo-500 text-center w-full"
+          >
+            {t('auth.forgot_link', 'Forgot your password?')}
+          </button>
+        )}
+
         <button
-          onClick={() => { setMode(isRegister ? 'login' : 'register'); setError(null) }}
-          className="mt-4 text-xs text-indigo-500 hover:text-indigo-600 text-center w-full"
+          onClick={() => { setMode(isRegister || isForgot ? 'login' : 'register'); setError(null); setInfo(null) }}
+          className="mt-3 text-xs text-indigo-500 hover:text-indigo-600 text-center w-full"
         >
-          {isRegister ? t('auth.have_account', 'Already have an account? Sign in') : t('auth.no_account', "Don't have an account? Register")}
+          {isForgot
+            ? t('auth.back_to_login', 'Back to sign in')
+            : isRegister
+              ? t('auth.have_account', 'Already have an account? Sign in')
+              : t('auth.no_account', "Don't have an account? Register")}
         </button>
       </div>
     </div>

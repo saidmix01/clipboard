@@ -15,13 +15,12 @@ electron_1.contextBridge.exposeInMainWorld('electronAPI', {
     onClipboardUpdate: (callback) => onChannel('clipboard-update', callback),
     getClipboardHistory: (opts) => electron_1.ipcRenderer.invoke('get-clipboard-history', opts),
     copyText: (text) => electron_1.ipcRenderer.send('copy-to-clipboard', text),
-    copyImage: (dataUrl) => electron_1.ipcRenderer.invoke('copy-image', dataUrl),
+    copyItem: (id) => electron_1.ipcRenderer.invoke('copy-item', id),
     pasteText: () => electron_1.ipcRenderer.send('paste-text'),
     // --- History ---
     deleteHistoryItem: (id) => electron_1.ipcRenderer.invoke('delete-history-item', id),
-    clearHistory: () => electron_1.ipcRenderer.invoke('clear-history'),
+    clearHistory: (opts) => electron_1.ipcRenderer.invoke('clear-history', opts),
     toggleFavorite: (item) => electron_1.ipcRenderer.send('toggle-favorite', item),
-    searchHistory: (payload) => electron_1.ipcRenderer.invoke('search-history', payload),
     // --- Window ---
     hideWindow: () => electron_1.ipcRenderer.invoke('hide-window'),
     closeWindow: () => electron_1.ipcRenderer.invoke('close-window'),
@@ -41,14 +40,8 @@ electron_1.contextBridge.exposeInMainWorld('electronAPI', {
     setActiveDevice: (id) => electron_1.ipcRenderer.invoke('devices:set-active', id),
     onDeviceChanged: (callback) => onChannel('device:changed', callback),
     onDeviceSyncCompleted: (callback) => onChannel('device:sync-completed', callback),
-    getClipboardItems: () => electron_1.ipcRenderer.invoke('clipboard:get-items'),
     // Sync de dispositivos
     notifyLoginSuccess: () => electron_1.ipcRenderer.send('auth:login-success'),
-    onDevicesSyncStart: (callback) => {
-        const listener = () => callback();
-        electron_1.ipcRenderer.on('devices:sync-start', listener);
-        return () => electron_1.ipcRenderer.removeListener('devices:sync-start', listener);
-    },
     onDevicesSyncComplete: (callback) => onChannel('devices:sync-complete', callback),
     // Sync Engine
     syncNow: () => electron_1.ipcRenderer.invoke('sync:now'),
@@ -62,14 +55,13 @@ electron_1.contextBridge.exposeInMainWorld('electronAPI', {
         refreshToken: () => electron_1.ipcRenderer.invoke('auth-force-refresh'),
     },
     // --- UI Features ---
-    openImageViewer: (url) => electron_1.ipcRenderer.send('open-image-viewer', url),
     openOCRWindow: (path) => electron_1.ipcRenderer.send('open-ocr-window', path),
     onOCRLoadImage: (callback) => {
         const listener = (_, path) => callback(path);
         electron_1.ipcRenderer.on('ocr-load-image', listener);
         return () => electron_1.ipcRenderer.removeListener('ocr-load-image', listener);
     },
-    openCodeEditor: (content) => electron_1.ipcRenderer.send('open-code-editor', content),
+    openCodeItem: (id) => electron_1.ipcRenderer.send('open-code-item', id),
     signalCodeReady: () => electron_1.ipcRenderer.send('code-window-ready'),
     onCodeLoadContent: (callback) => {
         const listener = (_, content) => callback(content);
@@ -83,9 +75,6 @@ electron_1.contextBridge.exposeInMainWorld('electronAPI', {
     uploadAvatar: () => electron_1.ipcRenderer.invoke('upload-avatar'),
     deleteFile: (fileId) => electron_1.ipcRenderer.invoke('delete-file', fileId),
     downloadFile: (fileId, fileName) => electron_1.ipcRenderer.invoke('download-file', fileId, fileName),
-    onFileUploaded: (cb) => onChannel('file-uploaded', cb),
-    onFileUploadError: (cb) => onChannel('file-upload-error', cb),
-    onFileUploadStatus: (cb) => onChannel('file-upload-status', cb),
     onDownloadProgress: (cb) => onChannel('download-progress', cb),
     onUpdateDownloaded: (cb) => onChannel('update-downloaded', cb),
     // --- Native System Notifications ---

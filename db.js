@@ -3,74 +3,335 @@ const fs = require('fs')
 const crypto = require('crypto')
 const os = require('os')
 const initSqlJs = require('sql.js')
+const settingsStore = require('./settings-store')
 
 let SQL = null
 let db = null
 let dbFilePath = null
+let persistTimer = null
+let settingsCache = null
+let dirty = false
+let lastPersistMs = 0
+let lastBackupAt = 0
+let userDataDir = null
 
+const PREVIEW_CHARS = 300
+const BACKUP_INTERVAL_MS = 10 * 60 * 1000
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) {}
+  }
+}
+
+function readFileWithRetry(filePath, maxRetries = 5, delayMs = 150) {
+  let lastErr = null
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      return fs.readFileSync(filePath)
+    } catch (err) {
+      lastErr = err
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+        sleepSync(delayMs * (i + 1))
+        continue
+      }
+      throw err
+    }
+  }
+  throw lastErr
+}
+
+let currentUserId = null
+
+function getDbFilename(userId) {
+  if (userId && typeof userId === 'string' && /^[a-zA-Z0-9_-]+$/.test(userId)) {
+    return `copyfy-${userId}.sqlite`
+  }
+  return 'copyfy-v2.sqlite'
+}
+
+async function loadSqlJs(app) {
+  if (SQL) return
+  const isPackaged = app.isPackaged
+  const locateFile = (file) => {
+    try {
+      if (isPackaged) {
+        const unpacked = path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'sql.js', 'dist', file)
+        if (fs.existsSync(unpacked)) return unpacked
+      }
+      return require.resolve('sql.js/dist/' + file)
+    } catch {
+      return path.join(__dirname, 'node_modules', 'sql.js', 'dist', file)
+    }
+  }
+  SQL = await initSqlJs({ locateFile })
+}
+
+/**
+ * Arranque: carga ajustes y sesión, y abre la base del usuario activo
+ * (o la anónima si no hay sesión).
+ */
 async function init(app) {
-  const dir = app.getPath('userData')
-  dbFilePath = path.join(dir, 'copyfy-v2.sqlite')
+  userDataDir = app.getPath('userData')
+  await loadSqlJs(app)
+  if (!settingsStore.load(userDataDir)) {
+    migrateFromSingleDatabase()
+  }
+  openUserDatabase(settingsStore.get().activeUserId)
+}
 
-  if (!SQL) {
-    const isPackaged = app.isPackaged
-    const locateFile = (file) => {
+function openUserDatabase(userId) {
+  const nextPath = path.join(userDataDir, getDbFilename(userId))
+  const previous = { db, dbFilePath, currentUserId }
+  db = null
+  dbFilePath = nextPath
+  currentUserId = userId || null
+  settingsCache = null
+  try {
+    openDatabaseFile()
+  } catch (e) {
+    // Si la base nueva no se puede leer, seguir con la que estaba abierta
+    db = previous.db
+    dbFilePath = previous.dbFilePath
+    currentUserId = previous.currentUserId
+    settingsCache = null
+    throw e
+  }
+  if (previous.db) {
+    try { previous.db.close() } catch (_) {}
+  }
+  lastBackupAt = 0
+}
+
+function openDatabaseFile() {
+  const dbExists = fs.existsSync(dbFilePath)
+  const bakPath = `${dbFilePath}.bak`
+
+  if (dbExists) {
+    let filebuffer
+    try {
+      filebuffer = readFileWithRetry(dbFilePath)
+    } catch (readErr) {
+      console.error('Failed to read existing DB without corruption:', readErr)
+      throw readErr
+    }
+
+    try {
+      db = new SQL.Database(filebuffer)
+      // Reescribir el archivo solo si la preparación cambió algo
+      const before = changeStamp()
+      createTables()
+      migrateData()
+      if (changeStamp() !== before) persist()
+      return
+    } catch (parseErr) {
+      console.error('DB format/init error, preserving corrupted file:', parseErr)
+      const corruptedPath = `${dbFilePath}.corrupted.${Date.now()}`
       try {
-        if (isPackaged) {
-          const unpacked = path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'sql.js', 'dist', file)
-          if (fs.existsSync(unpacked)) return unpacked
+        fs.renameSync(dbFilePath, corruptedPath)
+        console.warn('Corrupted DB moved to:', corruptedPath)
+      } catch (renameErr) {
+        console.error('Failed to move corrupted DB aside, aborting:', renameErr)
+        throw parseErr
+      }
+
+      if (fs.existsSync(bakPath)) {
+        try {
+          const bakBuffer = readFileWithRetry(bakPath)
+          db = new SQL.Database(bakBuffer)
+          createTables()
+          migrateData()
+          persist()
+          console.warn('Recovered DB from backup:', bakPath)
+          return
+        } catch (bakErr) {
+          console.error('Backup DB recovery also failed:', bakErr)
         }
-        return require.resolve('sql.js/dist/' + file)
-      } catch {
-        return path.join(__dirname, 'node_modules', 'sql.js', 'dist', file)
       }
     }
-    SQL = await initSqlJs({ locateFile })
   }
 
-  let dbExists = fs.existsSync(dbFilePath)
-  
+  db = new SQL.Database()
+  createTables()
+  persist()
+}
+
+function changeStamp() {
+  const total = db.exec('SELECT total_changes()')[0].values[0][0]
+  const schema = db.exec('PRAGMA schema_version')[0].values[0][0]
+  return `${schema}:${total}`
+}
+
+// --- Paso de una sola base (<= 1.2.8) a una base por usuario ---
+
+function userIdFromToken(token) {
   try {
-    if (dbExists) {
-        // Load existing DB
-        const filebuffer = fs.readFileSync(dbFilePath)
-        db = new SQL.Database(filebuffer)
-    } else {
-        // Create new DB
-        db = new SQL.Database()
-    }
-    
-    // Run initial schema creation (IF NOT EXISTS will handle it)
-    createTables()
-    persist()
-  } catch (e) {
-    console.error('Error initializing DB:', e)
-    
-    // Si la base de datos está corrupta, intentar recuperarse eliminándola y creando una nueva
-    if (e.message && e.message.includes('malformed')) {
-        console.warn('DB corruption detected. Recreating database...')
-        try {
-            if (fs.existsSync(dbFilePath)) {
-                // Backup corrupted file just in case
-                const backupPath = dbFilePath + '.corrupted.' + Date.now()
-                fs.copyFileSync(dbFilePath, backupPath)
-                console.log('Corrupted DB backed up to:', backupPath)
-                fs.unlinkSync(dbFilePath)
-            }
-        } catch (cleanupErr) {
-            console.error('Failed to cleanup corrupted DB:', cleanupErr)
-        }
-    }
+    const payload = JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8'))
+    const id = payload.sub || payload.userId || payload.id
+    return typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id) ? id : null
+  } catch {
+    return null
+  }
+}
 
-    // Fallback
+function readRows(database, sql) {
+  const rows = []
+  const stmt = database.prepare(sql)
+  while (stmt.step()) rows.push(stmt.getAsObject())
+  stmt.free()
+  return rows
+}
+
+/**
+ * Primera ejecución con ajustes separados: toma sesión y preferencias de
+ * copyfy-v2.sqlite y, si había una cuenta abierta, le entrega ese historial.
+ * El archivo original se conserva renombrado; no se borra nada.
+ */
+function migrateFromSingleDatabase() {
+  const v2Path = path.join(userDataDir, getDbFilename(null))
+  if (!fs.existsSync(v2Path)) return
+
+  let row = null
+  let old = null
+  let sourcePath = null
+  for (const candidate of [v2Path, `${v2Path}.bak`]) {
+    if (!fs.existsSync(candidate)) continue
+    const buffer = readFileWithRetry(candidate)
     try {
-        db = new SQL.Database()
-        createTables()
-        persist() // Save the fresh DB immediately
-    } catch(err) {
-        console.error('Critical DB Error', err)
+      old = new SQL.Database(buffer)
+      row = readRows(old, 'SELECT * FROM AppSettings LIMIT 1')[0] || null
+      sourcePath = candidate
+      break
+    } catch (e) {
+      console.error('[DB] No se pudo leer', path.basename(candidate), e.message)
+      try { old?.close() } catch (_) {}
+      old = null
     }
   }
+  if (!old) return
+
+  try {
+    const prefs = row ? normalizeSettings(row) : {}
+    const accessToken = settingsStore.decryptToken(prefs.accessToken)
+    const refreshToken = settingsStore.decryptToken(prefs.refreshToken)
+    const userId = accessToken ? userIdFromToken(accessToken) : null
+
+    if (userId) {
+      const userPath = path.join(userDataDir, getDbFilename(userId))
+      if (fs.existsSync(userPath)) {
+        mergeIntoDatabase(old, userPath)
+      } else {
+        fs.copyFileSync(sourcePath, userPath)
+      }
+    }
+
+    settingsStore.set({
+      activeUserId: userId,
+      accessToken: userId ? accessToken : null,
+      refreshToken: userId ? refreshToken : null,
+      isDarkMode: prefs.isDarkMode,
+      theme: prefs.theme || undefined,
+      language: prefs.language || undefined,
+      uiScale: prefs.uiScale || undefined,
+      globalShortcut: prefs.globalShortcut || undefined,
+      startMinimized: prefs.startMinimized,
+    })
+
+    if (userId) {
+      fs.renameSync(v2Path, `${v2Path}.antes-de-separar`)
+      fs.rmSync(`${v2Path}.bak`, { force: true })
+    }
+  } finally {
+    old.close()
+  }
+}
+
+/** Agrega a la base del usuario los items que solo existían en la base única. */
+function mergeIntoDatabase(source, targetPath) {
+  const target = new SQL.Database(readFileWithRetry(targetPath))
+  try {
+    const localOf = (d) => readRows(d, 'SELECT * FROM AppSettings LIMIT 1')[0]?.LocalDeviceId || null
+    const sourceLocal = localOf(source)
+    const targetLocal = localOf(target)
+    const deviceIds = new Set(readRows(target, 'SELECT Id FROM Devices').map((d) => d.Id))
+    const itemIds = new Set(readRows(target, 'SELECT Id FROM ClipboardItem').map((i) => i.Id))
+
+    const insert = (table, row) => {
+      const cols = Object.keys(row)
+      target.run(
+        `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+        cols.map((c) => row[c])
+      )
+    }
+    const mapDevice = (id) => (id && id === sourceLocal && targetLocal ? targetLocal : id)
+
+    for (const device of readRows(source, 'SELECT * FROM Devices')) {
+      if (mapDevice(device.Id) !== device.Id || deviceIds.has(device.Id)) continue
+      insert('Devices', { ...device, LastSync: null })
+    }
+    const stmt = source.prepare('SELECT * FROM ClipboardItem')
+    while (stmt.step()) {
+      const item = stmt.getAsObject()
+      if (!itemIds.has(item.Id)) insert('ClipboardItem', { ...item, DeviceId: mapDevice(item.DeviceId) })
+    }
+    stmt.free()
+
+    fs.copyFileSync(targetPath, `${targetPath}.bak`)
+    writeFileAtomic(targetPath, target.export())
+  } finally {
+    target.close()
+  }
+}
+
+/** Cambios de datos que se aplican una sola vez a cada base. */
+function migrateData() {
+  // Los tokens ya no viven en las bases de historial
+  db.run('UPDATE AppSettings SET AccessToken = NULL, RefreshToken = NULL WHERE AccessToken IS NOT NULL OR RefreshToken IS NOT NULL')
+  // El estado "en conflicto" ya no se usa: volver a la cola normal
+  db.run('UPDATE ClipboardItem SET Pending = 1, Meta = NULL WHERE Pending = 2')
+
+  // Imágenes base64 guardadas dentro de la base -> archivos
+  const ids = readRows(db, "SELECT Id FROM ClipboardItem WHERE Type = 'image' AND Value LIKE 'data:image%'").map((r) => r.Id)
+  let moved = 0
+  for (const id of ids) {
+    try {
+      const stored = storeDataImage(id, getItem(id).value)
+      if (!stored) continue
+      db.run('UPDATE ClipboardItem SET Value = ? WHERE Id = ?', [stored, id])
+      moved++
+    } catch (e) {
+      console.error('[DB] No se pudo mover una imagen a archivo:', e.message)
+    }
+  }
+  if (moved > 0) {
+    console.log(`[DB] ${moved} imágenes movidas a archivos`)
+    compact()
+  }
+}
+
+/** Escribe una imagen base64 en synced_images y devuelve su referencia. */
+function storeDataImage(id, dataUri) {
+  const match = /^data:image\/([a-zA-Z0-9.+-]+);base64,/.exec(String(dataUri || '').slice(0, 100))
+  if (!match || !/^[a-zA-Z0-9_-]+$/.test(String(id))) return null
+  const ext = match[1].split('+')[0].replace(/[^a-zA-Z0-9]/g, '') || 'png'
+  const dir = path.join(userDataDir, 'synced_images')
+  fs.mkdirSync(dir, { recursive: true })
+  const filePath = path.join(dir, `${id}.${ext}`)
+  fs.writeFileSync(filePath, Buffer.from(dataUri.slice(match[0].length), 'base64'))
+  return `[LOCAL_IMAGE]:${filePath}`
+}
+
+/** VACUUM reasigna rowids, y el índice de búsqueda depende de ellos. */
+function compact() {
+  try {
+    db.run('VACUUM')
+  } catch (e) {
+    console.error('[DB] VACUUM failed:', e.message)
+  }
+  rebuildFtsIndex()
 }
 
 function createTables() {
@@ -180,6 +441,16 @@ function createTables() {
       console.error('Migration error for Meta column:', e)
   }
 
+  // Momento de la última copia: ordena la lista sin tocar CreatedAt
+  try {
+      const info = db.exec("PRAGMA table_info(ClipboardItem)")[0].values;
+      if (!info.some(col => col[1] === 'LastCopiedAt')) {
+          db.run("ALTER TABLE ClipboardItem ADD COLUMN LastCopiedAt DATETIME")
+      }
+  } catch (e) {
+      console.error('Migration error for LastCopiedAt column:', e)
+  }
+
   // SyncQueue table for persistent queue
   db.run(`
     CREATE TABLE IF NOT EXISTS SyncQueue (
@@ -196,6 +467,7 @@ function createTables() {
 
   // Indexes
   db.run(`CREATE INDEX IF NOT EXISTS idx_clipboard_created ON ClipboardItem(CreatedAt DESC);`)
+  db.run(`CREATE INDEX IF NOT EXISTS idx_clipboard_recent ON ClipboardItem(COALESCE(LastCopiedAt, CreatedAt) DESC);`)
   db.run(`CREATE INDEX IF NOT EXISTS idx_clipboard_favorite ON ClipboardItem(IsFavorite);`)
   db.run(`CREATE INDEX IF NOT EXISTS idx_clipboard_device ON ClipboardItem(DeviceId, CreatedAt DESC);`)
   db.run(`CREATE INDEX IF NOT EXISTS idx_clipboard_pending ON ClipboardItem(Pending) WHERE Pending = 1;`)
@@ -214,6 +486,14 @@ function createTables() {
 // La tabla virtual usa el rowid de ClipboardItem como docid, de modo que los
 // triggers pueden mantenerla sincronizada de forma barata (DELETE/INSERT por docid)
 // sin importar por qué ruta del código se modifique ClipboardItem.
+function rebuildFtsIndex() {
+  db.run("DELETE FROM ClipboardItem_fts")
+  db.run(`
+    INSERT INTO ClipboardItem_fts(docid, Value)
+    SELECT rowid, Value FROM ClipboardItem WHERE Type = 'text' AND IsDeleted = 0;
+  `)
+}
+
 function ensureFtsIndex() {
   try {
     db.run(`
@@ -252,27 +532,134 @@ function ensureFtsIndex() {
     const ftsCount = db.exec("SELECT count(*) FROM ClipboardItem_fts")[0].values[0][0]
     const itemCount = db.exec("SELECT count(*) FROM ClipboardItem WHERE Type = 'text' AND IsDeleted = 0")[0].values[0][0]
     if (ftsCount !== itemCount) {
-      db.run("DELETE FROM ClipboardItem_fts")
-      db.run(`
-        INSERT INTO ClipboardItem_fts(docid, Value)
-        SELECT rowid, Value FROM ClipboardItem WHERE Type = 'text' AND IsDeleted = 0;
-      `)
+      rebuildFtsIndex()
       console.log(`[DB] FTS index rebuilt (${itemCount} text items indexed)`)
     }
   } catch (e) {
     console.error('[DB] Error setting up FTS index:', e)
   }
+
+  // One-time schema/sync migration via PRAGMA user_version (DAT-02)
+  try {
+    const verRes = db.exec("PRAGMA user_version")
+    const userVersion = verRes?.[0]?.values?.[0]?.[0] || 0
+    if (userVersion < 1) {
+      db.run("UPDATE Devices SET LastSync = NULL")
+      db.run("PRAGMA user_version = 1")
+      console.log('[DB] Migrated user_version -> 1 (reset LastSync for cursor backfill)')
+    }
+  } catch (e) {
+    console.error('[DB] user_version migration error:', e)
+  }
+}
+
+/**
+ * Abre el historial de otra cuenta y la deja como activa.
+ * El historial anónimo pasa a la primera cuenta que inicia sesión en este equipo;
+ * si ya hubo otra cuenta, se queda aparte.
+ */
+async function switchUserDatabase(app, userId) {
+  if (persistTimer || dirty) flushPersist()
+  const nextId = userId || null
+  const anonymousPath = path.join(userDataDir, getDbFilename(null))
+  let adopted = false
+
+  if (nextId && !currentUserId && !fs.existsSync(path.join(userDataDir, getDbFilename(nextId)))) {
+    const otherAccounts = fs.readdirSync(userDataDir)
+      .some((f) => /^copyfy-.+\.sqlite$/.test(f) && f !== path.basename(anonymousPath))
+    if (!otherAccounts && fs.existsSync(anonymousPath)) {
+      fs.copyFileSync(anonymousPath, path.join(userDataDir, getDbFilename(nextId)))
+      adopted = true
+    }
+  }
+
+  openUserDatabase(nextId)
+  settingsStore.set({ activeUserId: nextId })
+  if (adopted) {
+    fs.rmSync(anonymousPath, { force: true })
+    fs.rmSync(`${anonymousPath}.bak`, { force: true })
+  }
+}
+
+function writeFileAtomic(target, bytes) {
+  const tmpPath = `${target}.tmp`
+  try {
+    const fd = fs.openSync(tmpPath, 'w')
+    try {
+      // Vista sobre la misma memoria: no duplica la base al guardar
+      const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      let offset = 0
+      while (offset < data.length) offset += fs.writeSync(fd, data, offset, data.length - offset, offset)
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tmpPath, target)
+  } catch (e) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+    } catch (_) {}
+    throw e
+  }
+}
+
+function rotateBackup() {
+  if (!fs.existsSync(dbFilePath)) return
+  try {
+    fs.copyFileSync(dbFilePath, `${dbFilePath}.bak`)
+    lastBackupAt = Date.now()
+  } catch (bakErr) {
+    console.warn('Failed to rotate .bak:', bakErr)
+  }
 }
 
 function persist() {
   if (!dbFilePath || !db) return
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  const startedAt = Date.now()
   try {
-    const data = db.export()
-    fs.writeFileSync(dbFilePath, Buffer.from(data))
+    if (startedAt - lastBackupAt >= BACKUP_INTERVAL_MS) rotateBackup()
+    writeFileAtomic(dbFilePath, db.export())
+    dirty = false
+    lastPersistMs = Date.now() - startedAt
   } catch (e) {
     console.error('Error persisting DB:', e)
-    throw e // Propagar error para que el caller lo maneje
+    dirty = true
+    throw e
   }
+}
+
+/**
+ * Guarda en disco agrupando los cambios seguidos en una sola escritura.
+ * Cuanto más tarda en escribirse la base, más se espacian los guardados.
+ */
+function schedulePersist(delayMs) {
+  if (!dbFilePath || !db) return
+  dirty = true
+  if (persistTimer) return
+  const delay = delayMs ?? Math.min(Math.max(500, lastPersistMs * 10), 10000)
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    try {
+      persist()
+    } catch (e) {
+      schedulePersist(10000)
+    }
+  }, delay)
+}
+
+/** Guardado inmediato (al salir o cambiar de cuenta). */
+function flushPersist() {
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  if (!dirty) return
+  rotateBackup()
+  persist()
 }
 
 // --- CRUD Operations ---
@@ -322,7 +709,7 @@ function ensureLocalDevice() {
         stmt.free()
         
         updateSettings({ LocalDeviceId: newId })
-        persist()
+        schedulePersist()
         
         return newId
     } catch (e) {
@@ -358,11 +745,11 @@ function insertItem(value, type = 'text', deviceId = null, options = {}) {
         if (check.step()) {
           const existing = check.getAsObject()
           check.free()
-          const upd = db.prepare(`UPDATE ClipboardItem SET UpdatedAt = ? WHERE Id = ?`)
-          upd.bind([updatedAt, existing.Id])
+          const upd = db.prepare(`UPDATE ClipboardItem SET LastCopiedAt = ? WHERE Id = ?`)
+          upd.bind([now, existing.Id])
           upd.step()
           upd.free()
-          persist()
+          schedulePersist()
           return { id: existing.Id, value, type, createdAt: existing.CreatedAt }
         }
         check.free()
@@ -379,11 +766,11 @@ function insertItem(value, type = 'text', deviceId = null, options = {}) {
             checkId.free()
             // Ya existe, actualizamos timestamps y contenido si es necesario
             // Esto actúa como un "upsert" simple para sync
-            const upd = db.prepare(`UPDATE ClipboardItem SET Value = ?, Type = ?, UpdatedAt = ? WHERE Id = ?`)
-            upd.bind([value || '', type || 'text', updatedAt, id])
+            const upd = db.prepare(`UPDATE ClipboardItem SET Value = ?, Type = ?, UpdatedAt = ?, Version = ? WHERE Id = ?`)
+            upd.bind([value || '', type || 'text', updatedAt, options.version || 1, id])
             upd.step()
             upd.free()
-            persist()
+            schedulePersist()
             return { id, value, type, createdAt }
         }
         checkId.free()
@@ -391,7 +778,7 @@ function insertItem(value, type = 'text', deviceId = null, options = {}) {
 
     const stmt = db.prepare(`
       INSERT INTO ClipboardItem (Id, Value, Type, IsFavorite, CreatedAt, UpdatedAt, IsDeleted, Pending, DeviceId, Version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     // Pending logic:
     // If it's a forced insert (options.id exists, e.g. from remote sync), pending should be 0 (false)
@@ -407,16 +794,29 @@ function insertItem(value, type = 'text', deviceId = null, options = {}) {
         updatedAt, 
         options.isDeleted ? 1 : 0, 
         pendingStatus, 
-        deviceId
+        deviceId,
+        options.version || 1
     ])
     stmt.step()
     stmt.free()
-    persist()
+    schedulePersist()
     return { id, value, type, createdAt }
   } catch (e) {
     console.error('Error inserting item:', e)
     return null
   }
+}
+
+/**
+ * Columnas de los listados: solo un fragmento del contenido. El texto completo
+ * se pide con getItem(id) al copiar o abrir. Las rutas de imagen van enteras.
+ */
+function listColumns(prefix = '') {
+  const p = prefix
+  return `${p}Id AS Id, ${p}Type AS Type, ${p}IsFavorite AS IsFavorite, ${p}CreatedAt AS CreatedAt,
+    ${p}IsDeleted AS IsDeleted, ${p}DeviceId AS DeviceId, ${p}Version AS Version, length(${p}Value) AS Size,
+    CASE WHEN ${p}Type = 'image' AND ${p}Value LIKE '[LOCAL_IMAGE]:%' THEN ${p}Value
+         ELSE substr(${p}Value, 1, ${PREVIEW_CHARS}) END AS Value`
 }
 
 function getItems(limit = 20, offset = 0, filter = {}) {
@@ -462,28 +862,28 @@ function getItems(limit = 20, offset = 0, filter = {}) {
 
       if (useFts) {
         // Camino rápido: índice full-text (palabra/prefijo, sin tildes/mayúsculas).
-        query = `SELECT c.Id, c.Value, c.Type, c.IsFavorite, c.CreatedAt, c.IsDeleted, c.DeviceId
+        query = `SELECT ${listColumns('c.')}
                  FROM ClipboardItem c
                  JOIN ClipboardItem_fts f ON f.docid = c.rowid
                  WHERE c.IsDeleted = 0 AND c.Type = 'text' AND ClipboardItem_fts MATCH ?`
         params.push(ftsQuery)
         if (filter.favorite) query += " AND c.IsFavorite = 1"
         if (filter.deviceId) { query += " AND c.DeviceId = ?"; params.push(filter.deviceId) }
-        query += " ORDER BY c.CreatedAt DESC LIMIT ? OFFSET ?"
+        query += " ORDER BY COALESCE(c.LastCopiedAt, c.CreatedAt) DESC LIMIT ? OFFSET ?"
       } else {
         // Red de seguridad: substring literal (LIKE) para términos que el índice
         // por palabra/prefijo no cubre (ej. trozo en medio de una palabra).
-        query = "SELECT Id, Value, Type, IsFavorite, CreatedAt, IsDeleted, DeviceId FROM ClipboardItem WHERE IsDeleted = 0 AND Type = 'text' AND Value LIKE ?"
+        query = `SELECT ${listColumns()} FROM ClipboardItem WHERE IsDeleted = 0 AND Type = 'text' AND Value LIKE ?`
         params.push(`%${raw}%`)
         if (filter.favorite) query += " AND IsFavorite = 1"
         if (filter.deviceId) { query += " AND DeviceId = ?"; params.push(filter.deviceId) }
-        query += " ORDER BY CreatedAt DESC LIMIT ? OFFSET ?"
+        query += " ORDER BY COALESCE(LastCopiedAt, CreatedAt) DESC LIMIT ? OFFSET ?"
       }
       params.push(limit, offset)
     } else {
       // Sin búsqueda: listado normal. Seleccionamos solo las columnas necesarias
       // (evitamos traer Meta u otras columnas pesadas no usadas en normalizeItem).
-      query = "SELECT Id, Value, Type, IsFavorite, CreatedAt, IsDeleted, DeviceId FROM ClipboardItem WHERE IsDeleted = 0"
+      query = `SELECT ${listColumns()} FROM ClipboardItem WHERE IsDeleted = 0`
 
       if (filter.favorite) {
         query += " AND IsFavorite = 1"
@@ -497,7 +897,7 @@ function getItems(limit = 20, offset = 0, filter = {}) {
         params.push(filter.deviceId)
       }
 
-      query += " ORDER BY CreatedAt DESC LIMIT ? OFFSET ?"
+      query += " ORDER BY COALESCE(LastCopiedAt, CreatedAt) DESC LIMIT ? OFFSET ?"
       params.push(limit, offset)
     }
 
@@ -524,7 +924,7 @@ function setFavorite(id, isFavorite) {
     stmt.bind([isFavorite ? 1 : 0, now, id])
     stmt.step()
     stmt.free()
-    persist()
+    schedulePersist()
     return true
   } catch (e) {
     console.error('Error setting favorite:', e)
@@ -532,12 +932,75 @@ function setFavorite(id, isFavorite) {
   }
 }
 
+/**
+ * Borra el archivo de una imagen eliminada. Solo actúa sobre items de tipo imagen,
+ * dentro de las carpetas de imágenes de la app y si ningún otro item lo usa.
+ */
+function removeLocalImage(type, value) {
+  if (type !== 'image' || typeof value !== 'string' || !value.startsWith('[LOCAL_IMAGE]:')) return
+  try {
+    const target = fs.realpathSync(value.slice('[LOCAL_IMAGE]:'.length))
+    const inside = ['images', 'synced_images'].some((name) => {
+      const root = path.join(userDataDir, name)
+      if (!fs.existsSync(root)) return false
+      const rel = path.relative(fs.realpathSync(root), target)
+      return rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+    })
+    if (!inside) return
+    const stmt = db.prepare("SELECT 1 FROM ClipboardItem WHERE Value = ? AND IsDeleted = 0 LIMIT 1")
+    stmt.bind([value])
+    const inUse = stmt.step()
+    stmt.free()
+    if (!inUse) fs.unlinkSync(target)
+  } catch (_) {}
+}
+
 function deleteItem(id) {
   try {
-    const stmt = db.prepare("UPDATE ClipboardItem SET IsDeleted = 1, Pending = 1 WHERE Id = ?")
-    stmt.bind([id])
+    const existing = getItem(id)
+    const stmt = db.prepare("UPDATE ClipboardItem SET IsDeleted = 1, Pending = 1, Value = NULL, Meta = NULL, UpdatedAt = ? WHERE Id = ?")
+    stmt.bind([new Date().toISOString(), id])
     stmt.step()
     stmt.free()
+    if (existing) removeLocalImage(existing.type, existing.value)
+    schedulePersist()
+    return true
+  } catch (e) {
+    return false
+  }
+}
+
+function deleteItemRemote(id, updatedAt = null) {
+  try {
+    const existing = getItem(id)
+    const ts = updatedAt || new Date().toISOString()
+    const stmt = db.prepare("UPDATE ClipboardItem SET IsDeleted = 1, Pending = 0, Value = NULL, Meta = NULL, UpdatedAt = ? WHERE Id = ?")
+    stmt.bind([ts, id])
+    stmt.step()
+    stmt.free()
+    if (existing) removeLocalImage(existing.type, existing.value)
+    schedulePersist()
+    return true
+  } catch (e) {
+    return false
+  }
+}
+
+function clearAll(opts = {}) {
+  const keepFavorites = opts.keepFavorites !== false
+  try {
+    const query = keepFavorites
+      ? "SELECT Value FROM ClipboardItem WHERE IsDeleted = 0 AND IsFavorite = 0 AND Type = 'image'"
+      : "SELECT Value FROM ClipboardItem WHERE IsDeleted = 0 AND Type = 'image'"
+    const images = readRows(db, query)
+    const now = new Date().toISOString()
+    db.run(
+      `UPDATE ClipboardItem SET IsDeleted = 1, Pending = 1, Value = NULL, Meta = NULL, UpdatedAt = ?
+       WHERE IsDeleted = 0 ${keepFavorites ? 'AND IsFavorite = 0' : ''}`,
+      [now]
+    )
+    for (const img of images) removeLocalImage('image', img.Value)
+    compact()
     persist()
     return true
   } catch (e) {
@@ -545,67 +1008,63 @@ function deleteItem(id) {
   }
 }
 
-function clearAll() {
-    try {
-        db.run("UPDATE ClipboardItem SET IsDeleted = 1")
-        persist()
-        return true
-    } catch (e) {
-        return false
-    }
-}
-
 // AppSettings
 
+// Los ajustes de la instalación están en settings-store; en cada base solo quedan
+// los dispositivos de esa cuenta (SelectedDeviceId y LocalDeviceId).
 function getSettings() {
   try {
-    const stmt = db.prepare("SELECT * FROM AppSettings LIMIT 1")
-    if (stmt.step()) {
-      const row = stmt.getAsObject()
-      return normalizeSettings(row)
+    if (!settingsCache) {
+      let row = readRows(db, "SELECT Id, SelectedDeviceId, LocalDeviceId FROM AppSettings LIMIT 1")[0]
+      if (!row) {
+        const now = new Date().toISOString()
+        row = { Id: crypto.randomUUID() }
+        db.run("INSERT INTO AppSettings (Id, CreatedAt, UpdatedAt) VALUES (?, ?, ?)", [row.Id, now, now])
+        schedulePersist()
+      }
+      settingsCache = {
+        id: row.Id,
+        selectedDeviceId: row.SelectedDeviceId || null,
+        localDeviceId: row.LocalDeviceId || null,
+      }
     }
-    // Create default if not exists
-    const id = crypto.randomUUID()
-    const now = new Date().toISOString()
-    db.run(`INSERT INTO AppSettings (Id, CreatedAt, UpdatedAt, IsDarkMode, Language) VALUES ('${id}', '${now}', '${now}', 0, 'en')`)
-    persist()
-    return { Id: id, IsDarkMode: false, Language: 'en' }
+    return { ...settingsStore.get(), ...settingsCache }
   } catch (e) {
-    return {}
+    console.error('Error reading settings:', e)
+    return settingsStore.get()
   }
+}
+
+const GLOBAL_SETTINGS = {
+  IsDarkMode: (v) => ({ isDarkMode: Boolean(v) }),
+  Theme: (v) => ({ theme: v }),
+  Language: (v) => ({ language: v }),
+  UiScale: (v) => ({ uiScale: v }),
+  AccessToken: (v) => ({ accessToken: v || null }),
+  RefreshToken: (v) => ({ refreshToken: v || null }),
+  GlobalShortcut: (v) => ({ globalShortcut: v }),
+  StartMinimized: (v) => ({ startMinimized: Boolean(v) }),
 }
 
 function updateSettings(settings) {
   try {
-    const current = getSettings()
-    const now = new Date().toISOString()
-    
-    // Build update query dynamically
+    const patch = {}
+    for (const [key, map] of Object.entries(GLOBAL_SETTINGS)) {
+      if (settings[key] !== undefined) Object.assign(patch, map(settings[key]))
+    }
+    if (Object.keys(patch).length > 0) settingsStore.set(patch)
+
     const fields = []
     const values = []
-    
-    if (settings.IsDarkMode !== undefined) { fields.push("IsDarkMode = ?"); values.push(settings.IsDarkMode ? 1 : 0); }
-    if (settings.Theme !== undefined) { fields.push("Theme = ?"); values.push(settings.Theme); }
-    if (settings.Language !== undefined) { fields.push("Language = ?"); values.push(settings.Language); }
-    if (settings.UiScale !== undefined) { fields.push("UiScale = ?"); values.push(settings.UiScale); }
-    if (settings.AccessToken !== undefined) { fields.push("AccessToken = ?"); values.push(settings.AccessToken); }
-    if (settings.RefreshToken !== undefined) { fields.push("RefreshToken = ?"); values.push(settings.RefreshToken); }
-    if (settings.GlobalShortcut !== undefined) { fields.push("GlobalShortcut = ?"); values.push(settings.GlobalShortcut); }
-    if (settings.SelectedDeviceId !== undefined) { fields.push("SelectedDeviceId = ?"); values.push(settings.SelectedDeviceId); }
-    if (settings.LocalDeviceId !== undefined) { fields.push("LocalDeviceId = ?"); values.push(settings.LocalDeviceId); }
-    if (settings.StartMinimized !== undefined) { fields.push("StartMinimized = ?"); values.push(settings.StartMinimized ? 1 : 0); }
-    
-    if (fields.length === 0) return current
-
-    fields.push("UpdatedAt = ?")
-    values.push(now)
-    values.push(current.id) // <--- Check capitalization of ID in normalizeSettings
-
-    const stmt = db.prepare(`UPDATE AppSettings SET ${fields.join(', ')} WHERE Id = ?`)
-    stmt.bind(values)
-    stmt.step()
-    stmt.free()
-    persist()
+    for (const key of ['SelectedDeviceId', 'LocalDeviceId']) {
+      if (settings[key] !== undefined) { fields.push(`${key} = ?`); values.push(settings[key]) }
+    }
+    if (fields.length > 0) {
+      const current = getSettings()
+      db.run(`UPDATE AppSettings SET ${fields.join(', ')}, UpdatedAt = ? WHERE Id = ?`, [...values, new Date().toISOString(), current.id])
+      settingsCache = null
+      schedulePersist()
+    }
     return getSettings()
   } catch (e) {
     console.error('Error updating settings:', e)
@@ -650,6 +1109,8 @@ function registerDevice(deviceInfo) {
                     // Migrate related data
                     db.run("UPDATE ClipboardItem SET DeviceId = ? WHERE DeviceId = ?", [deviceInfo.Id, oldId])
                     db.run("UPDATE AppSettings SET SelectedDeviceId = ? WHERE SelectedDeviceId = ?", [deviceInfo.Id, oldId])
+                    db.run("UPDATE AppSettings SET LocalDeviceId = ? WHERE LocalDeviceId = ?", [deviceInfo.Id, oldId])
+                    settingsCache = null
                     
                     // Delete old device record
                     db.run("DELETE FROM Devices WHERE Id = ?", [oldId])
@@ -685,7 +1146,7 @@ function registerDevice(deviceInfo) {
             db.run("DELETE FROM Devices WHERE Id = 'local-device'")
         }
         
-        persist()
+        schedulePersist()
         return id
     } catch(e) {
         console.error('[DB] registerDevice error:', e)
@@ -718,7 +1179,9 @@ function getDevices() {
     try {
         // Force check table existence first
         const checkTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='Devices'")
-        if (!checkTable.step()) {
+        const hasTable = checkTable.step()
+        checkTable.free()
+        if (!hasTable) {
             return []
         }
 
@@ -739,24 +1202,11 @@ function setActiveDevice(id) {
     try {
         const now = new Date().toISOString()
         
-        // 1. Verify AppSettings row exists
-        const stmtGet = db.prepare("SELECT Id FROM AppSettings LIMIT 1")
-        if (!stmtGet.step()) {
-            stmtGet.free()
-            return false
-        }
-        const row = stmtGet.getAsObject()
-        const settingsId = row.Id
-        stmtGet.free()
+        updateSettings({ SelectedDeviceId: String(id) })
 
-        // 2. Perform Update
-        db.run("UPDATE AppSettings SET SelectedDeviceId = ?, UpdatedAt = ? WHERE Id = ?", [String(id), now, settingsId])
-        
-        // 3. Update Device UpdatedAt
         db.run("UPDATE Devices SET UpdatedAt = ? WHERE Id = ?", [now, id])
         
-        // 4. Persist to Disk
-        persist()
+        schedulePersist()
         
         return true
     } catch(e) {
@@ -771,7 +1221,7 @@ function updateAllItemsDevice(deviceId) {
         // or items that belonged to the previous local identifier?
         // To be safe, we only update NULLs.
         db.run("UPDATE ClipboardItem SET DeviceId = ? WHERE DeviceId IS NULL", [deviceId])
-        persist()
+        schedulePersist()
         return true
     } catch (e) {
         return false
@@ -781,7 +1231,7 @@ function updateAllItemsDevice(deviceId) {
 function claimOrphanItems(deviceId) {
     try {
         db.run("UPDATE ClipboardItem SET DeviceId = ? WHERE DeviceId IS NULL", [deviceId])
-        persist()
+        schedulePersist()
         return true
     } catch(e) {
         return false
@@ -791,7 +1241,7 @@ function claimOrphanItems(deviceId) {
 function markDeviceSynced(id) {
     try {
         db.run("UPDATE Devices SET Synced = 1 WHERE Id = ?", [id])
-        persist()
+        schedulePersist()
         return true
     } catch (e) {
         return false
@@ -821,7 +1271,7 @@ function updateDeviceLastSync(deviceId, timestamp) {
         stmt.bind([timestamp, new Date().toISOString(), deviceId])
         stmt.step()
         stmt.free()
-        persist()
+        schedulePersist()
         return true
     } catch (e) {
         console.error('Error updating last sync:', e)
@@ -841,7 +1291,9 @@ function normalizeItem(row) {
     updatedAt: row.UpdatedAt,
     isDeleted: !!row.IsDeleted,
     pending: row.Pending || 0,
-    deviceId: row.DeviceId
+    deviceId: row.DeviceId,
+    version: row.Version || 1,
+    size: row.Size ?? (row.Value ? row.Value.length : 0)
   }
 }
 
@@ -871,66 +1323,7 @@ function normalizeSettings(row) {
 // The old db.js had specific exports. I will try to map them or update main.js.
 // Since I'm refactoring main.js too, I'll export clean names.
 
-// --- Sync Queue Operations ---
-
-function saveSyncQueue(operations) {
-  try {
-    // Limpiar tabla actual
-    db.run("DELETE FROM SyncQueue")
-    
-    // Insertar operaciones
-    const stmt = db.prepare(`
-      INSERT INTO SyncQueue (Id, OperationType, ItemId, ItemData, Timestamp, Retries, NextRetryAt, CreatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    
-    operations.forEach(op => {
-      const id = crypto.randomUUID()
-      stmt.bind([
-        id,
-        op.type,
-        op.itemId,
-        JSON.stringify(op.item),
-        op.timestamp,
-        op.retries,
-        op.nextRetryAt || null,
-        new Date().toISOString()
-      ])
-      stmt.step()
-      stmt.reset()
-    })
-    
-    stmt.free()
-    persist()
-  } catch (e) {
-    console.error('Error saving sync queue:', e)
-  }
-}
-
-function getPendingSyncOperations() {
-  try {
-    const stmt = db.prepare("SELECT * FROM SyncQueue ORDER BY Timestamp ASC")
-    const operations = []
-    
-    while (stmt.step()) {
-      const row = stmt.getAsObject()
-      operations.push({
-        type: row.OperationType,
-        itemId: row.ItemId,
-        item: JSON.parse(row.ItemData),
-        timestamp: row.Timestamp,
-        retries: row.Retries,
-        nextRetryAt: row.NextRetryAt
-      })
-    }
-    
-    stmt.free()
-    return operations
-  } catch (e) {
-    console.error('Error getting pending sync operations:', e)
-    return []
-  }
-}
+// --- Sync ---
 
 function getPendingItems(deviceId = null) {
   try {
@@ -959,6 +1352,15 @@ function getPendingItems(deviceId = null) {
   }
 }
 
+function countPendingItems() {
+  try {
+    return db.exec("SELECT count(*) FROM ClipboardItem WHERE Pending = 1")[0].values[0][0]
+  } catch (e) {
+    console.error('Error counting pending items:', e)
+    return 0
+  }
+}
+
 function getItem(id) {
   try {
     const stmt = db.prepare("SELECT * FROM ClipboardItem WHERE Id = ?")
@@ -976,29 +1378,36 @@ function getItem(id) {
   }
 }
 
-function markItemAsSynced(itemId) {
+/**
+ * Marca un item como subido y guarda la versión que devolvió el servidor.
+ * Si el item cambió mientras se subía (pushedAt distinto) sigue pendiente.
+ */
+function markItemAsSynced(itemId, { version, updatedAt, pushedAt } = {}) {
   try {
-    const now = new Date().toISOString()
-    const stmt = db.prepare("UPDATE ClipboardItem SET Pending = 0, UpdatedAt = ? WHERE Id = ?")
-    stmt.bind([now, itemId])
-    stmt.step()
-    stmt.free()
-    persist()
+    if (version) db.run("UPDATE ClipboardItem SET Version = ? WHERE Id = ?", [version, itemId])
+    if (pushedAt === undefined) {
+      db.run("UPDATE ClipboardItem SET Pending = 0 WHERE Id = ?", [itemId])
+    } else {
+      db.run(
+        "UPDATE ClipboardItem SET Pending = 0, UpdatedAt = COALESCE(?, UpdatedAt) WHERE Id = ? AND UpdatedAt IS ?",
+        [updatedAt || null, itemId, pushedAt || null]
+      )
+    }
+    schedulePersist()
   } catch (e) {
     console.error('Error marking item as synced:', e)
   }
 }
 
-function markItemForSync(itemId) {
-  try {
-    const stmt = db.prepare("UPDATE ClipboardItem SET Pending = 1 WHERE Id = ?")
-    stmt.bind([itemId])
-    stmt.step()
-    stmt.free()
-    persist()
-  } catch (e) {
-    console.error('Error marking item for sync:', e)
-  }
+/** Todas las eliminaciones hechas hasta `before` ya están aplicadas en el servidor. */
+function markDeletionsSynced(before) {
+  db.run("UPDATE ClipboardItem SET Pending = 0 WHERE IsDeleted = 1 AND Pending = 1 AND UpdatedAt <= ?", [before])
+  schedulePersist()
+}
+
+function setItemVersion(itemId, version) {
+  db.run("UPDATE ClipboardItem SET Version = ? WHERE Id = ?", [version, itemId])
+  schedulePersist()
 }
 
 function updateItem(item) {
@@ -1020,87 +1429,25 @@ function updateItem(item) {
     ])
     stmt.step()
     stmt.free()
-    persist()
+    schedulePersist()
   } catch (e) {
     console.error('Error updating item:', e)
   }
 }
 
-function markAsConflicted(itemId, remoteItem) {
-  try {
-    // Guardar datos del conflicto en un campo JSON temporal
-    const remoteData = JSON.stringify(remoteItem);
-    const stmt = db.prepare("UPDATE ClipboardItem SET Pending = 2, Meta = ? WHERE Id = ?")
-    stmt.bind([remoteData, itemId])
-    stmt.step()
-    stmt.free()
-    persist()
-    
-    // Pending = 2 significa "conflicto detectado"
-    // Meta almacena temporalmente los datos remotos
-    console.log(`[DB] Marked item ${itemId} as conflicted`)
-  } catch (e) {
-    console.error('Error marking as conflicted:', e)
-  }
-}
-
-function getConflictedItems() {
-  try {
-    const stmt = db.prepare("SELECT * FROM ClipboardItem WHERE Pending = 2")
-    const items = []
-    
-    while (stmt.step()) {
-      const row = stmt.getAsObject()
-      const localItem = normalizeItem(row);
-      
-      // Intentar parsear los datos remotos del campo Meta
-      let remoteItem = {};
-      try {
-        if (row.Meta) {
-          remoteItem = JSON.parse(row.Meta);
-        }
-      } catch (e) {
-        console.error('[DB] Failed to parse remote item from Meta:', e);
-      }
-      
-      items.push({
-        local: localItem,
-        remote: remoteItem
-      })
-    }
-    
-    stmt.free()
-    return items
-  } catch (e) {
-    console.error('Error getting conflicted items:', e)
-    return []
-  }
-}
-
-function clearConflict(itemId) {
-  if (!itemId) {
-    console.error('Error clearing conflict: itemId is required')
-    return
-  }
-  try {
-    // Limpiar el estado de conflicto y el campo Meta
-    const stmt = db.prepare("UPDATE ClipboardItem SET Pending = 0, Meta = NULL WHERE Id = ?")
-    stmt.bind([itemId])
-    stmt.step()
-    stmt.free()
-    persist()
-  } catch (e) {
-    console.error('Error clearing conflict:', e)
-  }
-}
-
 module.exports = {
   init,
+  isOpen: () => Boolean(db),
+  switchUserDatabase,
+  persist,
+  schedulePersist,
+  flushPersist,
   insertItem,
   getItem,
   getItems,
   setFavorite,
   deleteItem,
+  deleteItemRemote,
   clearAll,
   getSettings,
   updateSettings,
@@ -1115,13 +1462,11 @@ module.exports = {
   updateDeviceLastSync,
   ensureLocalDevice,
   // Sync operations
-  saveSyncQueue,
-  getPendingSyncOperations,
   getPendingItems,
+  countPendingItems,
   markItemAsSynced,
-  markItemForSync,
+  markDeletionsSynced,
+  storeDataImage,
   updateItem,
-  markAsConflicted,
-  getConflictedItems,
-  clearConflict
+  setItemVersion
 }

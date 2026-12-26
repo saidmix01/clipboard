@@ -11,8 +11,6 @@
 
 import { createClient, SupabaseClient, RealtimeChannel } from '@supabase/supabase-js';
 
-const db = require('../db');
-
 export class RealtimeClient {
   private static instance: RealtimeClient;
   private supabase: SupabaseClient | null = null;

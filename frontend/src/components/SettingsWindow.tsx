@@ -205,8 +205,17 @@ function GeneralTab() {
     finally { setIsSyncing(false) }
   }
 
+  const [showClearConfirm, setShowClearConfirm] = useState(false)
+  const [keepFavoritesOnClear, setKeepFavoritesOnClear] = useState(true)
+
   const handleClearHistory = async () => {
-    await (window as any).electronAPI?.clearHistory?.()
+    setShowClearConfirm(true)
+  }
+
+  const confirmClearHistory = async () => {
+    await (window as any).electronAPI?.clearHistory?.({ keepFavorites: keepFavoritesOnClear })
+    setShowClearConfirm(false)
+    notifySuccess(t('settings.history_cleared', 'History cleared'))
   }
 
   const handleColorChange = async (key: string, val: string) => {
@@ -325,6 +334,37 @@ function GeneralTab() {
           <TrashIcon className="w-4 h-4" />
           {t('settings.clear_history', 'Clear all history')}
         </button>
+
+        {showClearConfirm && (
+          <div className="p-3 rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50/70 dark:bg-red-950/30 space-y-2.5">
+            <p className="text-xs font-medium text-red-700 dark:text-red-300">
+              {t('settings.clear_history_confirm', 'Clear local and synced clipboard history?')}
+            </p>
+            <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={keepFavoritesOnClear}
+                onChange={(e) => setKeepFavoritesOnClear(e.target.checked)}
+                className="rounded border-zinc-300"
+              />
+              <span>{t('settings.keep_favorites', 'Keep favorites')}</span>
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={confirmClearHistory}
+                className="px-3 py-1 text-xs font-medium bg-red-600 hover:bg-red-700 text-white rounded-md"
+              >
+                {t('settings.confirm_clear', 'Confirm')}
+              </button>
+              <button
+                onClick={() => setShowClearConfirm(false)}
+                className="px-3 py-1 text-xs font-medium border border-zinc-300 dark:border-zinc-700 rounded-md"
+              >
+                {t('ui.cancel', 'Cancel')}
+              </button>
+            </div>
+          </div>
+        )}
       </Section>
 
       {/* About */}
@@ -371,7 +411,7 @@ function DevicesTab() {
       setLoading(true)
       await (window as any).electronAPI?.setActiveDevice?.(device.Id)
       setCurrentDeviceId(device.Id)
-    } catch (e) {
+    } catch {
       notifyError('Error changing device')
     } finally {
       setLoading(false)
@@ -471,6 +511,7 @@ function ProfileTab() {
   const { t } = useTranslation()
   const [user, setUser] = useState<any>(null)
   const [name, setName] = useState('')
+  const [currentPassword, setCurrentPassword] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null)
@@ -516,33 +557,47 @@ function ProfileTab() {
       } else if (!res?.canceled) {
         notifyError(res?.error || t('user.error_update', 'Could not update avatar'))
       }
-    } catch (err: any) {
+    } catch {
       notifyError(t('user.error_update', 'Could not update avatar'))
     }
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (password && !currentPassword) {
+      notifyError(t('auth.error_current_password_required', 'Enter your current password'))
+      return
+    }
     if (password && password !== confirmPassword) {
       notifyError(t('auth.error_password_mismatch', 'Passwords do not match'))
       return
     }
     try {
       setLoading(true)
-      const updateData: any = {}
-      if (name !== user?.name) updateData.name = name
-      if (password) updateData.password = password
-
-      if (Object.keys(updateData).length > 0) {
-        await backendRequest('/users/me', 'PUT', updateData)
+      if (name !== user?.name) {
+        await backendRequest('/users/me', 'PUT', { name })
+      }
+      if (password) {
+        const res: any = await backendRequest('/auth/change-password', 'POST', {
+          currentPassword,
+          newPassword: password,
+        })
+        const newTokens = res?.data || res
+        if (newTokens?.token) {
+          await (window as any).electronAPI?.setConfig?.(
+            'session',
+            JSON.stringify({ token: newTokens.token, refreshToken: newTokens.refreshToken })
+          )
+        }
       }
 
       notifySuccess(t('user.update', 'Profile updated'))
+      setCurrentPassword('')
       setPassword('')
       setConfirmPassword('')
       loadUser()
     } catch (err: any) {
-      notifyError(t('user.error_update', 'Could not update'))
+      notifyError(err?.message || t('user.error_update', 'Could not update'))
     } finally {
       setLoading(false)
     }
@@ -610,16 +665,28 @@ function ProfileTab() {
         </div>
 
         {password && (
-          <div>
-            <label className="block text-xs font-medium text-zinc-500 mb-1">{t('user.confirm_password_placeholder', 'Confirm password')}</label>
-            <input
-              type="password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder={t('user.confirm_password_placeholder', 'Confirm password')}
-              className="w-full px-3 h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-          </div>
+          <>
+            <div>
+              <label className="block text-xs font-medium text-zinc-500 mb-1">{t('user.current_password_label', 'Current password')}</label>
+              <input
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder={t('user.current_password_placeholder', 'Current password')}
+                className="w-full px-3 h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-zinc-500 mb-1">{t('user.confirm_password_placeholder', 'Confirm password')}</label>
+              <input
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder={t('user.confirm_password_placeholder', 'Confirm password')}
+                className="w-full px-3 h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+          </>
         )}
 
         {/* Submit */}

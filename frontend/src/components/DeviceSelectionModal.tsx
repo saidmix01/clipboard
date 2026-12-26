@@ -74,7 +74,7 @@ export default function DeviceSelectionModal({ open, onClose, onSuccess }: Props
       setView('list')
       setNewDeviceName('')
       loadDevices()
-    } catch (e) {
+    } catch {
       notifyError(t('device.create_error'))
     } finally {
       setLoading(false)

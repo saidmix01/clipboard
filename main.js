@@ -1,16 +1,24 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-const { app, BrowserWindow, globalShortcut, clipboard, ipcMain, screen, nativeImage, Tray, Menu, shell, Notification, protocol, dialog } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, screen, nativeImage, Notification, protocol, net, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const crypto = require('crypto');
 const FormData = require('form-data');
+const { pathToFileURL } = require('url');
 const BackendDaemon_1 = require("./backend/BackendDaemon");
 const SyncEngine_1 = require("./backend/SyncEngine");
 const ipc_utils_1 = require("./backend/ipc-utils");
+const clipboardWatcher_1 = require("./backend/clipboardWatcher");
+const tray_1 = require("./backend/tray");
+const updater_1 = require("./backend/updater");
 const { autoUpdater } = require('electron-updater');
 const db = require('./db');
+// Debe declararse antes de que la app esté lista. corsEnabled permite que OCR
+// copie la imagen a un canvas sin que el navegador la marque como "contaminada".
+protocol.registerSchemesAsPrivileged([
+    { scheme: 'local-image', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }
+]);
 const { configureAutoLaunch } = require('./autolaunch');
 const log = {
     info: (...args) => console.log('[MAIN]', ...args),
@@ -23,14 +31,18 @@ let ocrWindow = null;
 let codeWindow = null;
 let settingsWindow = null;
 let pendingCodeContent = null;
+// Se conserva la referencia para que el recolector de basura no elimine el icono de la bandeja
 let tray;
 let isQuitting = false;
 let rebuildTrayMenu = null;
 // Set app name and ensure userData exists to avoid Lock file error (Error code: 3)
 app.setName('CopyFy++');
 if (process.platform === 'win32') {
-    app.setAppUserModelId('CopyFy++');
+    app.setAppUserModelId('SAIDMIX.CopyFy');
 }
+// 100 MB con una conexión lenta no caben en el límite normal de 30 s
+const FILE_TRANSFER_TIMEOUT_MS = 15 * 60 * 1000;
+const approvedUploadPaths = new Set();
 const userDataPath = app.getPath('userData');
 if (!fs.existsSync(userDataPath)) {
     try {
@@ -44,6 +56,7 @@ if (!fs.existsSync(userDataPath)) {
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
     app.quit();
+    process.exit(0);
 }
 else {
     app.on('second-instance', (event, commandLine, workingDirectory) => {
@@ -60,32 +73,9 @@ else {
 // Detect if launched at startup (minimized to tray)
 const startHidden = process.argv.includes('--hidden');
 // normalizeForIPC importado desde ./backend/ipc-utils
-// Helper: Broadcast update to main window with correct filtering
+// Helper: tell the windows that the history changed
 function broadcastUpdate() {
-    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
-        const settings = db.getSettings();
-        log.info(`[Main] broadcastUpdate settings.selectedDeviceId: ${settings.selectedDeviceId}`);
-        const filter = {};
-        if (settings.selectedDeviceId) {
-            filter.deviceId = settings.selectedDeviceId;
-        }
-        let items = db.getItems(20, 0, filter);
-        // Safety fallback: if device filter returns 0 items but DB has items, drop the filter
-        if (items.length === 0 && filter.deviceId) {
-            const allItems = db.getItems(1, 0, {});
-            if (allItems.length > 0) {
-                log.warn(`[Main] broadcastUpdate: device filter "${filter.deviceId}" returned 0 items but DB has data. Dropping filter.`);
-                items = db.getItems(20, 0, {});
-            }
-        }
-        log.info(`[Main] broadcastUpdate sending ${items.length} items (Device: ${filter.deviceId || 'ALL'})`);
-        try {
-            mainWindow.webContents.send('clipboard-update', (0, ipc_utils_1.normalizeForIPC)(items));
-        }
-        catch (e) {
-            log.error('[Main] Failed to send clipboard-update:', e);
-        }
-    }
+    BackendDaemon_1.BackendDaemon.getInstance().notifyClipboardUpdate();
 }
 // Position window near mouse cursor, clamped within the display bounds
 function positionWindowAtCursor() {
@@ -147,6 +137,12 @@ function createWindow() {
     else {
         mainWindow.loadURL(indexPath);
     }
+    mainWindow.on('close', (e) => {
+        if (!isQuitting) {
+            e.preventDefault();
+            mainWindow?.hide();
+        }
+    });
     mainWindow.once('ready-to-show', () => {
         broadcastUpdate();
         // Show the window on startup unless user chose to start minimized
@@ -242,7 +238,17 @@ function createSettingsWindow() {
         settingsWindow = null;
     });
 }
+// Las rutas de Windows (C:\\Users\\...) no sobreviven dentro de una URL sin codificar:
+// desde Electron 33 el navegador las descarta antes de llegar al manejador.
+function toLocalImageUrl(value) {
+    if (typeof value !== 'string' || !value.startsWith('local-image://'))
+        return value;
+    if (value.startsWith('local-image://file/'))
+        return value;
+    return 'local-image://file/' + encodeURIComponent(value.slice('local-image://'.length));
+}
 function createOCRWindow(imagePath) {
+    imagePath = toLocalImageUrl(imagePath);
     if (ocrWindow) {
         ocrWindow.focus();
         ocrWindow.webContents.send('ocr-load-image', imagePath);
@@ -359,153 +365,7 @@ ipcMain.on('app-ready', () => {
         });
     }
 });
-// Clipboard Watcher
-let lastText = '';
-let lastImageHash = '';
-let clipboardWatcherInterval = null;
-// --- Helper: Guardar imagen directamente y mostrar notificación nativa ---
-function saveImageDirectly(image, hash) {
-    try {
-        const imagesDir = path.join(app.getPath('userData'), 'images');
-        if (!fs.existsSync(imagesDir))
-            fs.mkdirSync(imagesDir, { recursive: true });
-        const filename = `${Date.now()}-${hash.substring(0, 8)}.png`;
-        const filePath = path.join(imagesDir, filename);
-        fs.writeFileSync(filePath, image.toPNG());
-        const backendDaemon = BackendDaemon_1.BackendDaemon.getInstance();
-        const result = backendDaemon.saveClipboardItem(`[LOCAL_IMAGE]:${filePath}`, 'image');
-        if (result) {
-            broadcastUpdate();
-            const syncEngine = SyncEngine_1.SyncEngine.getInstance();
-            syncEngine.enqueueItem(result.id, 'CREATE').catch(err => {
-                log.error('Failed to enqueue image for sync:', err);
-            });
-        }
-        // Notificación de imagen removida — demasiado frecuente para el usuario
-    }
-    catch (e) {
-        log.error('Error saving image:', e);
-    }
-}
-function startClipboardWatcher() {
-    // Prevenir múltiples watchers
-    if (clipboardWatcherInterval) {
-        return;
-    }
-    clipboardWatcherInterval = setInterval(() => {
-        try {
-            const text = clipboard.readText();
-            // ... existing text logic ...
-            if (text && text.trim() !== '' && text !== lastText) {
-                lastText = text;
-                // Usar BackendDaemon para guardar (incluye deviceId automáticamente)
-                const backendDaemon = BackendDaemon_1.BackendDaemon.getInstance();
-                const result = backendDaemon.saveClipboardItem(text, 'text');
-                if (result) {
-                    broadcastUpdate();
-                    // Encolar para sincronización
-                    const syncEngine = SyncEngine_1.SyncEngine.getInstance();
-                    syncEngine.enqueueItem(result.id, 'CREATE').catch(err => {
-                        log.error('Failed to enqueue item for sync:', err);
-                    });
-                }
-            }
-            // 1. Detect Images
-            const image = clipboard.readImage();
-            if (!image.isEmpty()) {
-                const buffer = image.getBitmap();
-                const hash = crypto.createHash('md5').update(buffer).digest('hex');
-                if (hash !== lastImageHash) {
-                    lastImageHash = hash;
-                    saveImageDirectly(image, hash);
-                }
-            }
-            // 2. Detect Files
-            let detectedFilePath = null;
-            if (process.platform === 'win32') {
-                // Windows: Try 'FileNameW'
-                // The buffer is UCS-2 (UTF-16LE) and might contain multiple paths separated by NULL
-                // We take the first valid path.
-                try {
-                    const buffer = clipboard.readBuffer('FileNameW');
-                    if (buffer.length > 0) {
-                        // Split by NULL character (0x0000 in UCS-2 is 2 bytes of zeros)
-                        // But since we decode to string first, we split by '\0'
-                        const allPaths = buffer.toString('ucs2').split('\0');
-                        // Find the first valid file path
-                        for (const p of allPaths) {
-                            const cleanPath = p.trim();
-                            if (cleanPath.length > 0 && cleanPath.match(/^[a-zA-Z]:\\/) && fs.existsSync(cleanPath)) {
-                                detectedFilePath = cleanPath;
-                                break;
-                            }
-                        }
-                    }
-                }
-                catch (e) {
-                    // ignore buffer read errors
-                }
-            }
-            else if (process.platform === 'darwin') {
-                // macOS: Try 'public.file-url'
-                // The clipboard often contains the file URL string e.g. file:///Users/name/file.png
-                const fileUrl = clipboard.read('public.file-url');
-                if (fileUrl && fileUrl.startsWith('file://')) {
-                    detectedFilePath = decodeURIComponent(fileUrl.replace('file://', ''));
-                }
-            }
-            else if (process.platform === 'linux') {
-                // Linux: Try 'text/uri-list' (Nautilus, etc) or 'text/plain' fallback
-                // usually contains file:///home/user/file.png\r\n...
-                // We take the first one for simplicity
-                const uriList = clipboard.read('text/uri-list');
-                if (uriList) {
-                    const lines = uriList.split(/[\r\n]+/);
-                    for (const line of lines) {
-                        if (line.startsWith('file://')) {
-                            detectedFilePath = decodeURIComponent(line.replace('file://', ''));
-                            break;
-                        }
-                    }
-                }
-            }
-            if (detectedFilePath && fs.existsSync(detectedFilePath)) {
-                try {
-                    const stat = fs.statSync(detectedFilePath);
-                    if (stat.isFile()) {
-                        // Unique hash for file based on path + modification time
-                        // Add type to hash to avoid collisions with text/images
-                        const fileHash = crypto.createHash('md5').update(`file:${detectedFilePath}:${stat.mtimeMs}`).digest('hex');
-                        if (fileHash !== lastImageHash) {
-                            lastImageHash = fileHash;
-                            const ext = path.extname(detectedFilePath).toLowerCase();
-                            const isImage = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.svg'].includes(ext);
-                            if (isImage) {
-                                // If it's an image file, treat it as an IMAGE type so it shows preview and saves to Image tab
-                                const image = nativeImage.createFromPath(detectedFilePath);
-                                saveImageDirectly(image, fileHash);
-                            }
-                            // Non-image files are ignored by the watcher — user uploads manually
-                        }
-                    }
-                }
-                catch (e) {
-                    // ignore access errors
-                }
-            }
-        }
-        catch (e) {
-            log.error('Clipboard watcher error:', e);
-        }
-    }, 1000);
-}
-function stopClipboardWatcher() {
-    if (clipboardWatcherInterval) {
-        clearInterval(clipboardWatcherInterval);
-        clipboardWatcherInterval = null;
-        log.info('[Main] Clipboard watcher stopped');
-    }
-}
+// Clipboard watcher extracted to ./backend/clipboardWatcher.ts
 // IPC Handlers
 // File Management IPC
 ipcMain.handle('list-files', async (_, params) => {
@@ -537,21 +397,29 @@ ipcMain.handle('select-file', async () => {
     });
     if (canceled || filePaths.length === 0)
         return null;
-    return filePaths[0];
+    const resolved = path.resolve(filePaths[0]);
+    approvedUploadPaths.add(resolved);
+    return resolved;
 });
 ipcMain.handle('upload-file', async (_, filePath) => {
     try {
-        if (!fs.existsSync(filePath))
+        const resolved = path.resolve(String(filePath || ''));
+        if (!approvedUploadPaths.has(resolved)) {
+            return { success: false, error: 'File path was not selected via file dialog' };
+        }
+        approvedUploadPaths.delete(resolved);
+        if (!fs.existsSync(resolved))
             throw new Error('File not found');
         const backend = BackendDaemon_1.BackendDaemon.getInstance();
         const form = new FormData();
-        form.append('file', fs.createReadStream(filePath));
+        form.append('file', fs.createReadStream(resolved));
         // Get selected device ID
         const deviceId = db.getSettings().selectedDeviceId;
         const res = await backend.request({
             url: '/api/files/upload',
             method: 'POST',
             data: form,
+            timeout: FILE_TRANSFER_TIMEOUT_MS,
             headers: {
                 ...form.getHeaders(),
                 'x-device-id': deviceId
@@ -580,6 +448,7 @@ ipcMain.handle('upload-avatar', async () => {
             url: '/users/me/avatar',
             method: 'POST',
             data: form,
+            timeout: FILE_TRANSFER_TIMEOUT_MS,
             headers: form.getHeaders()
         });
         return res;
@@ -606,6 +475,7 @@ ipcMain.handle('download-file', async (_, fileId, fileName) => {
     const res = await backend.request({
         url: `/api/files/${fileId}/download`,
         method: 'GET',
+        timeout: FILE_TRANSFER_TIMEOUT_MS,
         responseType: 'arraybuffer'
     });
     if (res.success) {
@@ -641,21 +511,11 @@ ipcMain.handle('delete-history-item', (_, id) => {
     broadcastUpdate();
     return []; // Return empty or updated list? Frontend seems to expect list but usually re-fetches or uses broadcast
 });
-ipcMain.handle('search-history', (_, payload) => {
-    const filter = {};
-    if (payload && payload.query)
-        filter.search = payload.query;
-    if (payload && payload.type)
-        filter.type = payload.type;
-    // Apply selected device filter
-    const settings = db.getSettings();
-    if (settings.selectedDeviceId) {
-        filter.deviceId = settings.selectedDeviceId;
-    }
-    return (0, ipc_utils_1.normalizeForIPC)(db.getItems(100, 0, filter));
-});
-ipcMain.handle('clear-history', () => {
-    db.clearAll();
+ipcMain.handle('clear-history', (_, opts) => {
+    const keepFavorites = opts?.keepFavorites !== false;
+    db.clearAll({ keepFavorites });
+    broadcastUpdate();
+    SyncEngine_1.SyncEngine.getInstance().clearRemote(keepFavorites);
     return [];
 });
 ipcMain.on('toggle-favorite', (_, { id, isFavorite }) => {
@@ -663,8 +523,7 @@ ipcMain.on('toggle-favorite', (_, { id, isFavorite }) => {
     broadcastUpdate();
 });
 ipcMain.on('copy-to-clipboard', (_, text) => {
-    lastText = text;
-    clipboard.writeText(text);
+    (0, clipboardWatcher_1.writeTextToClipboard)(text).catch((e) => log.error('[Main] copy-to-clipboard error:', e));
 });
 // Muestra una notificación indicando que el pegado automático no está disponible (fallback Linux)
 function notifyLinuxPasteUnavailable() {
@@ -687,13 +546,17 @@ function notifyLinuxPasteUnavailable() {
 ipcMain.on('paste-text', () => {
     const { execFile } = require('child_process');
     if (process.platform === 'win32') {
-        // Windows: helper nativo que envía Ctrl+V a la ventana en primer plano
+        // Hide popup first so focus returns to the target window before sending Ctrl+V (FUN-11)
+        if (mainWindow && mainWindow.isVisible())
+            mainWindow.hide();
         const pasteExe = path.join(__dirname, 'helpers', 'paste.exe');
         if (fs.existsSync(pasteExe)) {
-            execFile(pasteExe, (err) => {
-                if (err)
-                    log.error('Paste error:', err);
-            });
+            setTimeout(() => {
+                execFile(pasteExe, (err) => {
+                    if (err)
+                        log.error('Paste error:', err);
+                });
+            }, 80);
         }
     }
     else if (process.platform === 'darwin') {
@@ -720,18 +583,23 @@ ipcMain.on('paste-text', () => {
         }, 120);
     }
 });
-ipcMain.handle('copy-image', (_, dataUrl) => {
+// Copia un item completo por id: la lista solo tiene un fragmento del contenido
+ipcMain.handle('copy-item', async (_, id) => {
+    const item = db.getItem(id);
+    if (!item || item.isDeleted || !item.value)
+        return false;
+    if (item.type === 'image')
+        return copyImageToClipboard(item.value);
+    await (0, clipboardWatcher_1.writeTextToClipboard)(item.value);
+    return true;
+});
+async function copyImageToClipboard(dataUrl) {
     try {
         if (dataUrl.startsWith('[LOCAL_IMAGE]:')) {
             const p = dataUrl.replace('[LOCAL_IMAGE]:', '');
             if (fs.existsSync(p)) {
                 const img = nativeImage.createFromPath(p);
-                clipboard.writeImage(img);
-                const hash = crypto.createHash('md5').update(img.getBitmap()).digest('hex');
-                lastImageHash = hash;
-                // Update lastText to current clipboard text to prevent watcher from
-                // re-saving stale text that may remain alongside the image
-                lastText = clipboard.readText() || '';
+                await (0, clipboardWatcher_1.writeImageToClipboard)(img);
                 return true;
             }
         }
@@ -739,12 +607,7 @@ ipcMain.handle('copy-image', (_, dataUrl) => {
             // Handle base64 data URI images
             const img = nativeImage.createFromDataURL(dataUrl);
             if (!img.isEmpty()) {
-                clipboard.writeImage(img);
-                const hash = crypto.createHash('md5').update(img.getBitmap()).digest('hex');
-                lastImageHash = hash;
-                // Update lastText to current clipboard text to prevent watcher from
-                // re-saving stale text that may remain alongside the image
-                lastText = clipboard.readText() || '';
+                await (0, clipboardWatcher_1.writeImageToClipboard)(img);
                 return true;
             }
         }
@@ -754,14 +617,11 @@ ipcMain.handle('copy-image', (_, dataUrl) => {
         log.error('[Main] copy-image error:', e);
         return false;
     }
-});
+}
 ipcMain.handle('get-config', (_, key) => {
     const s = db.getSettings();
     if (key === 'session') {
-        return s.accessToken ? JSON.stringify({
-            token: s.accessToken,
-            refreshToken: s.refreshToken
-        }) : null;
+        return s.accessToken ? JSON.stringify({ isAuthenticated: true }) : null;
     }
     if (key === 'darkMode')
         return s.isDarkMode ? 'true' : 'false';
@@ -769,31 +629,32 @@ ipcMain.handle('get-config', (_, key) => {
         return s.selectedDeviceId || null;
     return null;
 });
-ipcMain.handle('set-config', (_, key, value) => {
+ipcMain.handle('set-config', async (event, key, value) => {
     if (key === 'session') {
-        try {
-            const v = JSON.parse(value);
-            db.updateSettings({ AccessToken: v.token, RefreshToken: v.refreshToken });
-            if (rebuildTrayMenu)
-                rebuildTrayMenu();
-        }
-        catch (e) { }
-    }
-    if (key === 'darkMode') {
-        db.updateSettings({ IsDarkMode: value === 'true' });
+        const v = JSON.parse(value);
+        await BackendDaemon_1.BackendDaemon.getInstance().startSession(v.token, v.refreshToken);
         if (rebuildTrayMenu)
             rebuildTrayMenu();
-        // Notify all windows
+    }
+    if (key === 'darkMode') {
+        const nextDark = value === 'true';
+        const currentDark = Boolean(db.getSettings()?.isDarkMode);
+        if (nextDark === currentDark)
+            return;
+        db.updateSettings({ IsDarkMode: nextDark });
+        if (rebuildTrayMenu)
+            rebuildTrayMenu();
+        // Notify only OTHER windows to prevent feedback loops (FUN-04)
         BrowserWindow.getAllWindows().forEach((win) => {
-            if (!win.isDestroyed()) {
-                win.webContents.send('theme-changed', value === 'true');
+            if (!win.isDestroyed() && win.webContents.id !== event.sender.id) {
+                win.webContents.send('theme-changed', nextDark);
             }
         });
     }
 });
-ipcMain.handle('remove-config', (_, key) => {
+ipcMain.handle('remove-config', async (_, key) => {
     if (key === 'session') {
-        db.updateSettings({ AccessToken: null, RefreshToken: null });
+        await BackendDaemon_1.BackendDaemon.getInstance().logout();
         if (rebuildTrayMenu)
             rebuildTrayMenu();
     }
@@ -821,7 +682,13 @@ ipcMain.handle('close-window', () => {
         win.hide();
 });
 ipcMain.handle('get-preferences', () => {
-    return db.getSettings();
+    const s = db.getSettings();
+    return {
+        ...s,
+        accessToken: undefined,
+        refreshToken: undefined,
+        isAuthenticated: Boolean(s.accessToken),
+    };
 });
 ipcMain.handle('set-preferences', (_, prefs) => {
     const dbUpdate = {};
@@ -849,7 +716,7 @@ ipcMain.handle('set-preferences', (_, prefs) => {
             currentTheme.fontSize = prefs.fontSize;
         dbUpdate.Theme = JSON.stringify(currentTheme);
     }
-    const newSettings = db.updateSettings(dbUpdate);
+    const { accessToken, refreshToken, ...newSettings } = db.updateSettings(dbUpdate) || {};
     if (dbUpdate.GlobalShortcut) {
         ipcMain.emit('update-global-shortcut', null, dbUpdate.GlobalShortcut);
     }
@@ -898,153 +765,114 @@ ipcMain.handle('register-new-device', (_, name) => {
 });
 // App Lifecycle
 app.whenReady().then(async () => {
-    await db.init(app);
+    // Antivirus o copias de seguridad pueden tener el archivo ocupado: dejar decidir
+    // al usuario en vez de cerrarse sin explicación.
+    while (true) {
+        try {
+            await db.init(app);
+            break;
+        }
+        catch (e) {
+            log.error('Failed to open database:', e);
+            const isEs = String(app.getLocale() || '').startsWith('es');
+            const choice = dialog.showMessageBoxSync({
+                type: 'error',
+                title: 'CopyFy++',
+                message: isEs ? 'No se pudo abrir el historial' : 'Could not open your history',
+                detail: (isEs
+                    ? 'Otro programa puede estar usando el archivo. Tus datos no se han modificado.'
+                    : 'Another program may be using the file. Your data has not been changed.') + `\n\n${e?.message || e}`,
+                buttons: isEs ? ['Reintentar', 'Salir'] : ['Retry', 'Quit'],
+                defaultId: 0,
+                cancelId: 1
+            });
+            if (choice === 1) {
+                app.exit(1);
+                return;
+            }
+        }
+    }
     configureAutoLaunch();
     if (process.platform === 'darwin' && app.dock) {
         app.dock.hide();
     }
-    BackendDaemon_1.BackendDaemon.getInstance();
+    BackendDaemon_1.BackendDaemon.getInstance().prepareLocalDevice();
     log.info('Backend Daemon Initialized');
     const syncEngine = SyncEngine_1.SyncEngine.getInstance();
     syncEngine.startScheduler();
     log.info('Sync Engine Initialized');
-    const device = db.getDevice();
-    let deviceId = device ? device.Id : null;
-    if (deviceId) {
-        db.registerDevice({
-            Id: deviceId,
-            OsName: process.platform,
-            Name: device.Name,
-            VersionApp: app.getVersion()
+    // Block external navigation and new windows in all renderer WebContents (SEC-09)
+    app.on('web-contents-created', (_event, contents) => {
+        contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        contents.on('will-navigate', (navEvent, navigationUrl) => {
+            try {
+                const parsed = new URL(navigationUrl);
+                const isLocalDev = !app.isPackaged && parsed.hostname === '127.0.0.1' && parsed.port === '5173';
+                const isFile = parsed.protocol === 'file:';
+                if (!isLocalDev && !isFile) {
+                    navEvent.preventDefault();
+                }
+            }
+            catch {
+                navEvent.preventDefault();
+            }
         });
-        // Claim orphan items (legacy items with NULL deviceId) for this local device
-        db.claimOrphanItems(deviceId);
-        // Ensure we have a selected device in settings (default to local)
-        if (!db.getSettings().selectedDeviceId) {
-            db.setActiveDevice(deviceId);
-        }
-    }
-    protocol.registerFileProtocol('local-image', (request, callback) => {
-        const url = request.url.replace('local-image://', '');
+    });
+    // Serve only files inside userData/images or userData/synced_images (SEC-09).
+    // La URL es local-image://file/<ruta codificada con encodeURIComponent>.
+    const allowedImageRoots = [
+        path.resolve(app.getPath('userData'), 'images'),
+        path.resolve(app.getPath('userData'), 'synced_images'),
+    ];
+    const isInside = (root, target) => {
+        const rel = path.relative(root, target);
+        return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+    };
+    protocol.handle('local-image', (request) => {
         try {
-            const decodedUrl = decodeURIComponent(url);
-            return callback(decodedUrl);
+            const rawPath = decodeURIComponent(request.url.replace(/^local-image:\/\/(file\/)?/i, ''));
+            const resolved = path.resolve(rawPath);
+            if (!allowedImageRoots.some((root) => isInside(root, resolved)) || !fs.existsSync(resolved)) {
+                return new Response('', { status: 403 });
+            }
+            const realTarget = fs.realpathSync(resolved);
+            const realAllowed = allowedImageRoots.some((root) => {
+                if (!fs.existsSync(root))
+                    return false;
+                return isInside(fs.realpathSync(root), realTarget);
+            });
+            if (!realAllowed)
+                return new Response('', { status: 403 });
+            return net.fetch(pathToFileURL(realTarget).toString()).then((res) => {
+                const headers = new Headers(res.headers);
+                headers.set('Access-Control-Allow-Origin', '*');
+                return new Response(res.body, { status: res.status, headers });
+            });
         }
-        catch (error) {
-            console.error('Failed to register protocol', error);
+        catch {
+            return new Response('', { status: 404 });
         }
     });
     createWindow();
-    let iconName = '64x64.png';
-    if (process.platform === 'darwin')
-        iconName = 'iconTemplate.png';
-    else if (process.platform === 'linux')
-        iconName = '32x32.png';
-    let iconPath = path.join(__dirname, 'frontend', 'media', iconName);
-    if (!fs.existsSync(iconPath)) {
-        iconPath = path.join(__dirname, 'frontend', 'media', '64x64.png'); // fallback
-    }
-    if (fs.existsSync(iconPath)) {
-        let trayImage = nativeImage.createFromPath(iconPath);
-        // La barra de menú de macOS y la mayoría de bandejas de Linux esperan iconos pequeños.
-        // El icono de origen es de 64px, así que lo reescalamos para que no se vea gigante/borroso.
-        if (process.platform === 'darwin') {
-            trayImage = trayImage.resize({ width: 18, height: 18 });
+    const traySetup = (0, tray_1.setupTray)({
+        baseDir: __dirname,
+        getMainWindow: () => mainWindow,
+        positionWindowAtCursor,
+        openAuthWindow: createAuthWindow,
+        openSettingsWindow: createSettingsWindow,
+        onQuit: () => { isQuitting = true; app.quit(); },
+    });
+    tray = traySetup.tray;
+    rebuildTrayMenu = traySetup.rebuildTrayMenu;
+    ipcMain.on('auth:login-success', () => {
+        rebuildTrayMenu?.();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('session-changed', 'logged-in');
         }
-        else if (process.platform === 'linux') {
-            trayImage = trayImage.resize({ width: 22, height: 22 });
-        }
-        tray = new Tray(trayImage);
-        const buildTrayMenu = () => {
-            const settings = db.getSettings();
-            const isDark = settings.isDarkMode;
-            const hasSession = !!settings.accessToken;
-            const lang = settings.language || 'en';
-            const isEn = lang.startsWith('en');
-            const template = [
-                {
-                    label: isEn ? 'Show CopyFy++' : 'Mostrar CopyFy++',
-                    click: () => {
-                        positionWindowAtCursor();
-                        mainWindow.show();
-                        mainWindow.focus();
-                    }
-                },
-                { type: 'separator' },
-                {
-                    label: isDark ? (isEn ? 'Light mode' : 'Modo claro') : (isEn ? 'Dark mode' : 'Modo oscuro'),
-                    click: () => {
-                        const newDark = !isDark;
-                        db.updateSettings({ IsDarkMode: newDark });
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            mainWindow.webContents.send('theme-changed', newDark);
-                        }
-                        buildTrayMenu();
-                    }
-                },
-                ...(hasSession ? [
-                    {
-                        label: isEn ? 'Log out' : 'Cerrar sesión',
-                        click: async () => {
-                            db.updateSettings({ AccessToken: null, RefreshToken: null });
-                            if (mainWindow && !mainWindow.isDestroyed()) {
-                                mainWindow.webContents.send('session-changed', null);
-                            }
-                            buildTrayMenu();
-                        }
-                    }
-                ] : [
-                    {
-                        label: isEn ? 'Log in' : 'Iniciar sesión',
-                        click: () => { mainWindow.hide(); createAuthWindow(); }
-                    }
-                ]),
-                { type: 'separator' },
-                {
-                    label: isEn ? 'Settings' : 'Configuración',
-                    click: () => { mainWindow.hide(); createSettingsWindow(); }
-                },
-                {
-                    label: isEn ? 'Sync' : 'Sincronizar',
-                    click: () => {
-                        const se = SyncEngine_1.SyncEngine.getInstance();
-                        se.syncNow().catch(() => { });
-                    }
-                },
-                { type: 'separator' },
-                {
-                    label: isEn ? 'Quit' : 'Salir',
-                    click: () => { isQuitting = true; app.quit(); }
-                }
-            ];
-            const contextMenu = Menu.buildFromTemplate(template);
-            tray.setContextMenu(contextMenu);
-        };
-        buildTrayMenu();
-        rebuildTrayMenu = buildTrayMenu;
-        tray.setToolTip('CopyFy++');
-        // Rebuild tray menu when auth state changes
-        ipcMain.on('auth:login-success', () => {
-            buildTrayMenu();
-            // Notify main window to reload session
-            if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('session-changed', 'logged-in');
-            }
-        });
-        tray.on('click', () => {
-            if (mainWindow.isVisible()) {
-                mainWindow.hide();
-            }
-            else {
-                positionWindowAtCursor();
-                mainWindow.show();
-                mainWindow.focus();
-            }
-        });
-    }
-    startClipboardWatcher();
+    });
+    (0, clipboardWatcher_1.startClipboardWatcher)();
     const settings = db.getSettings();
-    const shortcut = settings.globalShortcut || 'Alt+X';
+    let currentShortcut = settings.globalShortcut || 'Alt+X';
     const registerShortcut = (accelerator) => {
         globalShortcut.unregisterAll();
         try {
@@ -1057,50 +885,31 @@ app.whenReady().then(async () => {
                     mainWindow.focus();
                 }
             });
-            if (!ret) {
-                console.log('Registration failed for shortcut:', accelerator);
-            }
+            return Boolean(ret);
         }
         catch (e) {
-            console.error('Error registering shortcut', e);
+            log.error('Error registering shortcut', e);
+            return false;
         }
     };
-    registerShortcut(shortcut);
+    registerShortcut(currentShortcut);
     ipcMain.on('update-global-shortcut', (_, newShortcut) => {
-        db.updateSettings({ GlobalShortcut: newShortcut });
-        registerShortcut(newShortcut);
+        if (registerShortcut(newShortcut)) {
+            currentShortcut = newShortcut;
+            db.updateSettings({ GlobalShortcut: newShortcut });
+        }
+        else {
+            // Revert to previous shortcut if new one fails (FUN-11)
+            registerShortcut(currentShortcut);
+            if (Notification.isSupported()) {
+                new Notification({
+                    title: 'CopyFy++',
+                    body: `Could not register shortcut "${newShortcut}". Reverted to "${currentShortcut}".`,
+                }).show();
+            }
+        }
     });
-    // --- Auto-actualización (independiente del login) ---
-    if (app.isPackaged) {
-        autoUpdater.autoDownload = true;
-        autoUpdater.autoInstallOnAppQuit = true;
-        autoUpdater.on('update-available', (info) => {
-            log.info('[Updater] Update available:', info.version);
-        });
-        autoUpdater.on('download-progress', (progress) => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('download-progress', progress);
-            }
-        });
-        autoUpdater.on('update-downloaded', (info) => {
-            log.info('[Updater] Update downloaded:', info.version);
-            if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('update-downloaded', info.version);
-            }
-        });
-        autoUpdater.on('error', (err) => {
-            log.error('[Updater] Error:', err?.message || err);
-        });
-        // Verificar actualizaciones al iniciar y luego cada 4 horas
-        autoUpdater.checkForUpdatesAndNotify().catch((err) => {
-            log.error('[Updater] Check failed:', err?.message || err);
-        });
-        setInterval(() => {
-            autoUpdater.checkForUpdatesAndNotify().catch((err) => {
-                log.error('[Updater] Periodic check failed:', err?.message || err);
-            });
-        }, 4 * 60 * 60 * 1000);
-    }
+    (0, updater_1.setupAutoUpdater)(autoUpdater);
 });
 app.on('window-all-closed', () => {
 });
@@ -1108,44 +917,25 @@ app.on('before-quit', () => {
     isQuitting = true;
     globalShortcut.unregisterAll();
     // Cleanup: Detener clipboard watcher
-    stopClipboardWatcher();
+    (0, clipboardWatcher_1.stopClipboardWatcher)();
+    if (!db.isOpen())
+        return;
     // Cleanup: Detener SyncEngine
     const syncEngine = SyncEngine_1.SyncEngine.getInstance();
     syncEngine.destroy();
+    // Flush any debounced DB writes before exiting
+    try {
+        db.flushPersist();
+    }
+    catch (e) {
+        log.error('Failed to flush DB on quit:', e);
+    }
     log.info('[Main] App cleanup completed');
 });
-ipcMain.on('open-image-viewer', (_, dataUrl) => {
-    if (dataUrl.startsWith('[LOCAL_IMAGE]:')) {
-        const p = dataUrl.replace('[LOCAL_IMAGE]:', '');
-        createOCRWindow(`local-image://${p}`);
-        return;
-    }
-    if (dataUrl.startsWith('local-image://')) {
-        createOCRWindow(dataUrl);
-        return;
-    }
-    if (dataUrl.startsWith('data:image')) {
-        try {
-            const match = dataUrl.match(/^data:image\/([a-zA-Z0-9.+-]+);base64,(.*)$/);
-            const ext = match && match[1] ? (match[1].includes('svg') ? 'svg' : match[1].split('+')[0].split('.').pop()) : 'png';
-            const b64 = match && match[2] ? match[2] : dataUrl.split(',')[1];
-            if (b64) {
-                const buf = Buffer.from(b64, 'base64');
-                const imagesDir = path.join(app.getPath('userData'), 'images', 'tmp');
-                if (!fs.existsSync(imagesDir))
-                    fs.mkdirSync(imagesDir, { recursive: true });
-                const filename = `view-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext || 'png'}`;
-                const filePath = path.join(imagesDir, filename);
-                fs.writeFileSync(filePath, buf);
-                createOCRWindow(`local-image://${filePath}`);
-                return;
-            }
-        }
-        catch (e) {
-            console.error('Failed to persist data URL image:', e);
-        }
-    }
-    createOCRWindow(`local-image://${dataUrl}`);
+ipcMain.on('open-code-item', (_, id) => {
+    const item = db.getItem(id);
+    if (item && item.type !== 'image')
+        createCodeWindow(item.value || '');
 });
 ipcMain.on('open-ocr-window', (_, imagePath) => {
     if (imagePath.startsWith('[LOCAL_IMAGE]:')) {
@@ -1183,7 +973,4 @@ ipcMain.on('open-ocr-window', (_, imagePath) => {
         return;
     }
     createOCRWindow(imagePath);
-});
-ipcMain.on('open-code-editor', (_, content) => {
-    createCodeWindow(content);
 });

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import ReactCrop, { centerCrop, makeAspectCrop, type Crop, type PixelCrop } from 'react-image-crop'
+import { ReactCrop, centerCrop, makeAspectCrop, type Crop, type PixelCrop } from 'react-image-crop'
 import 'react-image-crop/dist/ReactCrop.css'
 import Tesseract from 'tesseract.js'
 import { ClipboardDocumentIcon, ArrowPathIcon } from '@heroicons/react/24/outline'
@@ -57,38 +57,36 @@ export default function OCRWindow() {
   const runOCR = async () => {
     if (!imgRef.current) return
     
-    // If no crop, use full image
-    if (!completedCrop?.width || !completedCrop?.height) {
-         doOCR(imgRef.current.src)
-         return
-    }
-
     const image = imgRef.current
+    // If no crop, use full image
+    const area = completedCrop?.width && completedCrop?.height
+      ? completedCrop
+      : { x: 0, y: 0, width: image.width, height: image.height }
     const canvas = document.createElement('canvas')
     const scaleX = image.naturalWidth / image.width
     const scaleY = image.naturalHeight / image.height
-    canvas.width = completedCrop.width * scaleX
-    canvas.height = completedCrop.height * scaleY
+    canvas.width = area.width * scaleX
+    canvas.height = area.height * scaleY
     const ctx = canvas.getContext('2d')
 
     if (!ctx) return
 
     ctx.drawImage(
       image,
-      completedCrop.x * scaleX,
-      completedCrop.y * scaleY,
-      completedCrop.width * scaleX,
-      completedCrop.height * scaleY,
+      area.x * scaleX,
+      area.y * scaleY,
+      area.width * scaleX,
+      area.height * scaleY,
       0,
       0,
-      completedCrop.width * scaleX,
-      completedCrop.height * scaleY,
+      area.width * scaleX,
+      area.height * scaleY,
     )
 
     canvas.toBlob((blob) => {
         if (blob) {
             const url = URL.createObjectURL(blob)
-            doOCR(url)
+            doOCR(url).finally(() => URL.revokeObjectURL(url))
         }
     }, 'image/png')
   }
@@ -96,18 +94,20 @@ export default function OCRWindow() {
   const doOCR = async (url: string) => {
       setLoading(true)
       setProgress(0)
+      let worker: any = null
       try {
-        const result = await Tesseract.recognize(
-            url,
-            'eng+spa',
-            {
-                logger: m => {
-                    if (m.status === 'recognizing text') {
-                        setProgress(m.progress)
-                    }
-                }
+        worker = await Tesseract.createWorker('eng+spa', 1, {
+          workerPath: './tesseract/worker.min.js',
+          corePath: './tesseract/',
+          langPath: './tesseract',
+          workerBlobURL: false,
+          logger: (m: any) => {
+            if (m.status === 'recognizing text') {
+              setProgress(m.progress)
             }
-        )
+          },
+        })
+        const result = await worker.recognize(url)
         setText(result.data.text)
         if (result.data.text) {
              ;(window as any).electronAPI?.copyText?.(result.data.text)
@@ -118,6 +118,9 @@ export default function OCRWindow() {
           console.error(e)
           notifyError(t('ocr.ocr_error'))
       } finally {
+          if (worker) {
+            try { await worker.terminate() } catch {}
+          }
           setLoading(false)
       }
   }
@@ -140,6 +143,7 @@ export default function OCRWindow() {
                   >
                       <img 
                         ref={imgRef} 
+                        crossOrigin="anonymous"
                         src={imgSrc} 
                         onLoad={onImageLoad}
                         alt="Target"

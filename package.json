@@ -6,8 +6,8 @@
     "dev": "concurrently \"npm run dev --prefix frontend\" \"tsc -p tsconfig.main.json --watch\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "build": "npm run build --prefix frontend",
     "start": "electron .",
-    "sql": "electron . --sql-mode",
-    "dist": "electron-builder",
+    "test": "node tests/db-safety.test.js && node tests/dedupe.test.js && node --test tests/accounts.test.js tests/sync.test.js",
+    "dist": "npm run build && tsc -p tsconfig.main.json && electron-builder",
     "dist:store": "npm run build && tsc -p tsconfig.main.json && electron-builder --win appx",
     "dist:win": "npm run build && tsc -p tsconfig.main.json && electron-builder --win nsis"
   },
@@ -30,7 +30,7 @@
       ],
       "addAutoLaunchExtension": true
     },
-    "buildVersion": "1.2.7.0",
+    "buildVersion": "1.2.8.0",
     "publish": [
       {
         "provider": "github",
@@ -44,12 +44,11 @@
       "frontend/media/**/*",
       "main.js",
       "db.js",
+      "settings-store.js",
       "preload.js",
       "config.js",
       "autolaunch.js",
-      "sync-daemon.js",
       "backend/**/*",
-      "viewer/**/*",
       "public/**/*",
       "helpers/**/*",
       "package.json",
@@ -57,9 +56,7 @@
     ],
     "asarUnpack": [
       "helpers/paste.exe",
-      "helpers/paste-image.exe",
-      "node_modules/sql.js/dist/sql-wasm.wasm",
-      "sync-daemon.js"
+      "node_modules/sql.js/dist/sql-wasm.wasm"
     ],
     "directories": {
       "buildResources": "build"
@@ -121,12 +118,11 @@
   "description": "Clipboard manager con sincronización y atajos, empaquetado para Electron",
   "devDependencies": {
     "@types/node": "^25.0.10",
-    "concurrently": "^9.2.0",
-    "electron": "^28.3.3",
+    "concurrently": "^10.1.0",
+    "electron": "^45.8.2",
     "electron-builder": "^26.0.12",
-    "node-gyp": "^11.2.0",
     "typescript": "^5.9.3",
-    "wait-on": "^8.0.3"
+    "wait-on": "^9.5.1"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.111.0",

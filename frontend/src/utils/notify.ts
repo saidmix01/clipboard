@@ -3,16 +3,17 @@
  * Reemplaza react-hot-toast con Electron Notification API.
  */
 
-const electronAPI = (window as any).electronAPI
-
 export function notify(body: string, title = 'CopyFy++') {
-  electronAPI?.showNotification?.({ title, body })
+  const showNotification = window.electronAPI?.showNotification as
+    | ((opts: { title: string; body: string }) => void)
+    | undefined;
+  showNotification?.({ title, body });
 }
 
 export function notifySuccess(body: string) {
-  notify(body)
+  notify(body);
 }
 
 export function notifyError(body: string) {
-  notify(body, 'CopyFy++ - Error')
+  notify(body, 'CopyFy++ - Error');
 }

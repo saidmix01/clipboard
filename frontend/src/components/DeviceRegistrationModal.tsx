@@ -51,7 +51,7 @@ export default function DeviceRegistrationModal({ onSuccess }: Props) {
           await (window as any).electronAPI?.registerNewDevice?.(deviceName)
           setOpen(false)
           onSuccess()
-      } catch (err) {
+      } catch {
           notifyError(t('device.register_error'))
       } finally {
           setLoading(false)

@@ -3,7 +3,8 @@ export type ItemType = 'text' | 'image' | 'code' | 'file' | 'html'
 export type HistoryItem = {
   id?: string
   type: ItemType
-  value: string
+  value: string // en listados puede ser solo el comienzo; ver `size`
+  size?: number
   favorite: boolean
   createdAt?: string
   imagePath?: string

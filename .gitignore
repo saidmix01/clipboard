@@ -6,3 +6,5 @@ cert.pfx
 workers/dist/
 .DS_Store
 *.ipynb
+
+tests/.tmp/

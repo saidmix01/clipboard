@@ -12,6 +12,7 @@ function normalizeItemForIPC(i) {
         type: i.type,
         favorite: i.favorite,
         createdAt: i.createdAt,
+        size: i.size || 0,
         imagePath: i.type === 'image' &&
             typeof i.value === 'string' &&
             i.value.startsWith('[LOCAL_IMAGE]:')
